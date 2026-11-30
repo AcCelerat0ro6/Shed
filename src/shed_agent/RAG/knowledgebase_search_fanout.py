@@ -10,9 +10,11 @@ import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from .retriever import RetrieveEngine, RetrieveParams, RetrieveResult, RetrieverEngineType, RetrieverType
+from .knowledgebase_search_image import group_params, observed_pool, refill_and_filter
+from .retrieval_trace import RetrieveTracer
 
 logger = logging.getLogger(__name__)
 STORE_FANOUT_LIMIT = 4
@@ -159,12 +161,15 @@ class StoreGroup:
     engine: CompositeRetrieveEngine
     base_params: tuple[RetrieveParams, ...]
     top_k: int
+    image_kb_ids: frozenset[str] = frozenset()
+    vector_threshold: float = 0.0
+    tracer: RetrieveTracer | None = None
 
 
 async def retrieve_group(group: StoreGroup, *, deadline: float | None = None) -> list[RetrieveResult]:
     """每次调用复制参数并覆盖 TopK，供后续对同一组加深检索。"""
-    params = tuple(replace(p, top_k=group.top_k) for p in group.base_params)
-    results, error = await group.engine.retrieve(params, deadline=deadline)
+    params = group_params(group)
+    results, error = await observed_pool(group, params, "initial", deadline)
     if error is not None:
         if not results:
             raise error
@@ -173,7 +178,7 @@ async def retrieve_group(group: StoreGroup, *, deadline: float | None = None) ->
             "retrieve returned partial results: %s (kb_count=%d store_kind=%s result_sets=%d)",
             error, len(group.kb_ids), "bound" if group.store_id else "env", len(results), exc_info=error,
         )
-    return results
+    return await refill_and_filter(group, params, results, deadline)
 
 
 def _store_timeout() -> int:

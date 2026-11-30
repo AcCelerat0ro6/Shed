@@ -30,6 +30,9 @@ class SearchKnowledgeBase:
     vector_store_id: str | None = None
     knowledge_base_type: str = "document"
     question_generation_enabled: bool = False
+    image_vector_enabled: bool = False
+    storage_provider: str = ""
+    storage_backend_id: str | None = None
 
     @property
     def has_embedding_model(self) -> bool:
@@ -59,9 +62,10 @@ class KnowledgeBaseNotFoundError(LookupError):
     code = 1003
 
 
-async def validate_same_embedding_model(kbs: Sequence[SearchKnowledgeBase], models: SearchModelService) -> None:
-    if len(kbs) <= 1:
-        return
+async def resolve_embedding_model_keys(
+    kbs: Sequence[SearchKnowledgeBase], models: SearchModelService,
+) -> dict[str, str]:
+    """返回以知识库 ID 为键的向量空间标识，解析失败时沿用该库的模型 ID。"""
     # 相同配置 ID 只查一次。不同配置也可以指向同一个名称、端点和维度。
     keys: dict[str, str] = {}
     for model_id in dict.fromkeys(kb.embedding_model_id for kb in kbs):
@@ -74,10 +78,16 @@ async def validate_same_embedding_model(kbs: Sequence[SearchKnowledgeBase], mode
             if model is None:
                 logger.warning("cannot resolve embedding model %s", sanitize_for_log(model_id))
         keys[model_id] = f"{model.name}|{model.base_url}|{model.dimension}" if model is not None else model_id
+    return {kb.id: keys[kb.embedding_model_id] for kb in kbs}
 
+
+async def validate_same_embedding_model(kbs: Sequence[SearchKnowledgeBase], models: SearchModelService) -> None:
+    if len(kbs) <= 1:
+        return
+    keys = await resolve_embedding_model_keys(kbs, models)
     primary_key = None
     for kb in kbs:
-        key = keys[kb.embedding_model_id]
+        key = keys[kb.id]
         if key == "":
             continue
         if primary_key is None:

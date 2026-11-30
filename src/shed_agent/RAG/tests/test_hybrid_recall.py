@@ -4,16 +4,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from my_coding_agent.RAG import (
+from shed_agent.RAG import (
     CompositeRetrieveEngine, EmbeddingModelIdentity, EmbeddingModelMismatchError, HybridSearchRecall,
     IndexWithScore, KnowledgeBaseNotFoundError, MatchType,
     RetrievalScope, RetrieveParams, RetrieveResult, RetrieverType, SearchKnowledgeBase, SearchParams,
     SourceType, StoreEngineRegistry, VectorStoreBindingInvalidError, VectorStoreUnavailableError,
 )
-from my_coding_agent.RAG import knowledgebase_search_fanout as fanout
-from my_coding_agent.RAG import knowledgebase_search_storegroup as storegroup
-from my_coding_agent.RAG.embedder import is_embed_query
-from my_coding_agent.RAG.retrieval_trace import current_retrieve_span
+from shed_agent.RAG import knowledgebase_search_fanout as fanout
+from shed_agent.RAG import knowledgebase_search_storegroup as storegroup
+from shed_agent.RAG.embedder import is_embed_query
+from shed_agent.RAG.retrieval_trace import current_retrieve_span
 
 VECTOR, KEYWORDS = RetrieverType.VECTOR, RetrieverType.KEYWORDS
 
@@ -79,6 +79,7 @@ def test_scoped_recall_shares_embedding_and_runs_each_index_concurrently():
                                 question_generation_enabled=True),
         ]
         trace = Mock()
+        trace.start_span.side_effect = lambda name, *_: trace.start_span.return_value if name == "retrieve" else Mock()
         recall, repo, models, model = services(kbs, resolve, tracer=trace)
         scope = RetrievalScope("lib", "1", "3", doc_types=("migration",))
         request = SearchParams(query_text=" upgrade ", match_count=2, scope=scope, knowledge_ids=("lib@2",),

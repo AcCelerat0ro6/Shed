@@ -48,7 +48,7 @@ class MatchType(IntEnum):
     NEARBY_CHUNK = 2
     HISTORY = 3
     PARENT_CHUNK = 4
-    RELATION_CHUNK = 5
+    RELATION_CHUNK = 5  # 保留 WeKnora 的匹配类型编号，供读取已有结果使用。
     GRAPH = 6
     WEB_SEARCH = 7
     DIRECT_LOAD = 8

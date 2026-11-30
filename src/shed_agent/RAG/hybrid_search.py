@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
-from .knowledgebase_search import get_query_embedding
-from .knowledgebase_search_fanout import retrieve_from_stores, sanitize_for_log
+from .knowledgebase_search import get_query_embedding, get_query_image_embedding
+from .knowledgebase_search_image import apply_image_recall
+from .knowledgebase_search_fanout import StoreGroup, retrieve_from_stores, sanitize_for_log
 from .knowledgebase_search_storegroup import (
     ChannelBuilder, KnowledgeBaseNotFoundError, SearchKnowledgeBase, SearchKnowledgeBaseRepository,
     SearchModelService, StoreEngineResolver,
@@ -17,9 +18,18 @@ from .knowledgebase_search_storegroup import (
 from .retrieval_trace import LogTracer, RetrieveTracer, current_retrieve_span, summarize_retrieve_output
 from .retriever import RetrieveResult, RetrieverType
 from .retriever_config import DEFAULT_RETRIEVAL_TOP_K
-from .search import SearchParams, _MAX_RETRIEVAL_POOL_SIZE
+from .search import ImageSearchParams, SearchParams, _MAX_RETRIEVAL_POOL_SIZE
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _RecallBatch:
+    primary: SearchKnowledgeBase
+    knowledge_bases: Sequence[SearchKnowledgeBase]
+    groups: list[StoreGroup]
+    depth: int
+    results: list[RetrieveResult]
 
 
 class HybridSearchRecall:
@@ -59,7 +69,14 @@ class HybridSearchRecall:
         depth = min(max(params.match_count * 5, DEFAULT_RETRIEVAL_TOP_K) * len(kb_ids), _MAX_RETRIEVAL_POOL_SIZE)
         embedding_kb = primary if primary.has_embedding_model else next((kb for kb in kbs if kb.has_embedding_model), None)
         needs_embedding = params.query_embedding is None or len(params.query_embedding) == 0
-        if needs_embedding and embedding_kb is not None and not params.disable_vector_match:
+        if isinstance(params, ImageSearchParams) and params.query_image and not params.disable_vector_match and needs_embedding:
+            if embedding_kb is None:
+                raise ValueError("no embedding model for the query image")
+            embedding = await get_query_image_embedding(
+                embedding_kb.id, params.query_image, repo=self._repo, model_service=self._models,
+            )
+            params = replace(params, query_embedding=embedding)
+        elif needs_embedding and embedding_kb is not None and not params.disable_vector_match:
             embedding = await get_query_embedding(
                 embedding_kb.id, params.query_text, repo=self._repo, model_service=self._models,
             )
@@ -75,6 +92,11 @@ class HybridSearchRecall:
         召回期间取消 task 会通知各路停止。各组均能交回结果时仍返回已取得的结果集；
         若某组因取消而整组失败，则传播取消。
         """
+        return (await self._recall(kb_id, params, deadline=deadline)).results
+
+    async def _recall(
+        self, kb_id: str, params: SearchParams, *, deadline: float | None = None,
+    ) -> _RecallBatch:
         params = replace(params, match_count=params.effective_match_count)
         if params.tag_ids:
             raise NotImplementedError("tag filters are not supported by text recall")
@@ -88,8 +110,11 @@ class HybridSearchRecall:
         )
         if not any(group.base_params for group in groups):
             logger.info("no retrievable indexing pipelines across %d KBs", len(kbs))
-            return []
+            return _RecallBatch(primary, kbs, groups, depth, [])
 
+        async with asyncio.timeout_at(deadline):
+            groups = await apply_image_recall(groups, kbs, params, self._models)
+        groups = [replace(group, tracer=self._tracer) for group in groups]
         logger.info("starting multi-store retrieval: group_count=%d", len(groups))
         span = self._tracer.start_span("retrieve", {
             "query_text": params.query_text, "kb_ids": kb_ids, "knowledge_ids": params.knowledge_ids,
@@ -110,6 +135,6 @@ class HybridSearchRecall:
             raise
         else:
             span.finish(summarize_retrieve_output(results), None)
-            return results
+            return _RecallBatch(primary, kbs, groups, depth, results)
         finally:
             current_retrieve_span.reset(token)

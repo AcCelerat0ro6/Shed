@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, fields
 
 
 DEFAULT_RETRIEVAL_TOP_K = 50  # 默认召回深度，也用作混合检索候选池的下限。
+DEFAULT_RERANK_THRESHOLD = 0.2
 MAX_REQUESTED_RESULTS = 200  # knowledge-search 的请求数和请求级 rerank.top_k 的上限。
 
 
@@ -48,7 +49,7 @@ class RetrievalConfig:
 
     def get_effective_rerank_threshold(self) -> float:
         if self is None or self.rerank_threshold <= 0:
-            return 0.2
+            return DEFAULT_RERANK_THRESHOLD
         return self.rerank_threshold
 
     def get_effective_rrf_k(self) -> int:

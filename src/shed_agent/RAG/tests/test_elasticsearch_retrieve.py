@@ -6,7 +6,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from my_coding_agent.RAG import (
+from shed_agent.RAG import (
     CompositeRetrieveEngine,
     ElasticsearchRetrieveRepository,
     ElasticsearchSettings,

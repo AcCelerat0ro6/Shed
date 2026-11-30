@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextvars import ContextVar
-from typing import Protocol
+from typing import Protocol, runtime_checkable
+
+from .imageprep import ImageLimits, PreparedImage
 
 
 class EmbedderPooler(Protocol):
@@ -31,6 +33,25 @@ class Embedder(EmbedderPooler, Protocol):
     def get_dimensions(self) -> int: ...
 
     def get_model_id(self) -> str: ...
+
+
+@runtime_checkable
+class ImageEmbedder(Protocol):
+    def accepts_images(self) -> bool: ...
+    def image_limits(self) -> ImageLimits: ...
+    async def batch_embed_images(self, images: Sequence[PreparedImage]) -> Sequence[Sequence[float]]: ...
+
+
+def as_image_embedder(model: Embedder) -> ImageEmbedder | None:
+    return model if isinstance(model, ImageEmbedder) and model.accepts_images() else None
+
+
+async def embed_image_query(model: ImageEmbedder, image: PreparedImage) -> Sequence[Sequence[float]]:
+    token = _query_input.set(True)
+    try:
+        return await model.batch_embed_images([image])
+    finally:
+        _query_input.reset(token)
 
 
 _query_input: ContextVar[bool] = ContextVar("embedding_query_input", default=False)

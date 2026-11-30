@@ -4,7 +4,8 @@ import logging
 from collections.abc import Sequence
 from typing import Protocol
 
-from .embedder import Embedder, embed_query
+from .embedder import Embedder, as_image_embedder, embed_image_query, embed_query
+from .imageprep import prepare_image
 
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,32 @@ async def _embed_with_model(
         raise
 
     vector = await embed_query(model, query_text)
+    return _validate_dimension(model, vector)
+
+
+async def get_query_image_embedding(
+    kb_id: str, image: bytes, *, repo: KnowledgeBaseRepository, model_service: EmbeddingModelService,
+) -> Sequence[float]:
+    if not image:
+        raise ValueError("query image is empty")
+    kb = await repo.get_knowledge_base_by_id(kb_id)
+    model_id = kb.embedding_model_id
+    try:
+        model = await model_service.get_embedding_model(model_id)
+    except Exception:
+        logger.exception("get_query_image_embedding: failed to get embedding model %r", model_id)
+        raise
+    image_model = as_image_embedder(model)
+    if image_model is None:
+        raise ValueError(f"embedding model {model.get_model_name()} cannot embed images")
+    prepared = prepare_image(image, image_model.image_limits())
+    vectors = await embed_image_query(image_model, prepared)
+    if not vectors or not len(vectors[0]):
+        raise ValueError("embedding model returned no vector for the query image")
+    return _validate_dimension(model, vectors[0])
+
+
+def _validate_dimension(model: Embedder, vector: Sequence[float]) -> Sequence[float]:
     actual = len(vector)
     if actual:
         expected = model.get_dimensions()

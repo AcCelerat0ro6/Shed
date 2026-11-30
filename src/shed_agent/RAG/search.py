@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 from typing import Protocol, TypeAlias
 
 from .retriever import IndexWithScore, JsonValue, MatchType, RetrievalScope
 from .retriever_config import DEFAULT_RETRIEVAL_TOP_K
-from .types.rerank import RerankOptions, is_rerank_enabled
+from .imageprep import validate_query_image
+from .type.rerank import RerankOptions, is_rerank_enabled
 
 
 class SearchMode(StrEnum):
@@ -41,6 +43,12 @@ class SearchParams:
     rerank: RerankOptions | None = None  # 缺省时直接返回召回结果。
     scope: RetrievalScope | None = None  # 项目扩展，指定默认包及版本、文档类型范围。
 
+    def primary_knowledge_base_id(self, default_id: str | None = None) -> str:
+        """显式知识库优先，其次使用宿主默认库，最后按包名选库。"""
+        if self.knowledge_base_ids:
+            return self.knowledge_base_ids[0]
+        return default_id or (self.scope.package if self.scope is not None else "")
+
     @property
     def effective_match_count(self) -> int:
         """对应 HybridSearch.normalizedMatchCount，保留请求中的原值。"""
@@ -56,12 +64,32 @@ class SearchParams:
 
     def validate(self) -> None:
         """按 Go 的 HTTP HybridSearch handler 规则检查查询文本、预计算向量和重排的组合。"""
+        RerankOptions.validate(self.rerank)
         if self.query_text.strip():
             return
         if self.mode != SearchMode.SEMANTIC or self.query_embedding is None or len(self.query_embedding) == 0:
             raise ValueError("query_text is required unless semantic search has a precomputed query_embedding")
         if is_rerank_enabled(self.rerank):
             raise ValueError("query_text is required when rerank is enabled")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ImageSearchParams(SearchParams):
+    """检索原图，文本可同时用于关键词匹配和重排。"""
+
+    query_image: bytes = field(default=b"", repr=False)
+    query_image_media_type: str = ""
+
+    def validate(self) -> None:
+        if not self.query_image:
+            return SearchParams.validate(self)
+        RerankOptions.validate(self.rerank)
+        validate_query_image(self.query_image, self.query_image_media_type)
+        if not self.query_text.strip():
+            if self.disable_vector_match:
+                raise ValueError("an image-only search requires vector recall")
+            if is_rerank_enabled(self.rerank):
+                raise ValueError("query_text is required when rerank is enabled")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -78,7 +106,7 @@ class SourceLocator:
     mapping: str = ""
     partial: bool = False
     page: int = 0
-    bbox: tuple[float, float, float, float] | None = None
+    bbox: tuple[float, ...] | None = None  # Go []float64；常规矩形包含四个坐标。
     block: int = 0
     slide: int = 0
     sheet: str = ""
@@ -95,6 +123,26 @@ class SourceLocator:
 
 
 SourceLocators: TypeAlias = tuple[SourceLocator, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MatchedImage:
+    chunk_id: str
+    knowledge_base_id: str
+    url: str
+
+
+def decode_chunk_metadata(value: JsonValue | bytes) -> dict[str, JsonValue]:
+    """读取仓储的 JSON 对象。空字段与 JSON null 没有元数据，损坏的数据交由调用方处理。"""
+    if value == "" or value == b"":
+        return {}
+    if isinstance(value, (str, bytes)):
+        value = json.loads(value)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("chunk metadata must be a JSON object")
+    return value
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -120,7 +168,8 @@ class CitationSource:
     source_locators: SourceLocators | None = None
     # 从该原始分块读取；每个相邻块保留自己的标题路径和元数据。
     context_header: str = ""
-    chunk_metadata: JsonValue = field(default=None, hash=False)
+    chunk_metadata: JsonValue | bytes = field(default=None, hash=False)
+    image_info: str = ""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -145,7 +194,7 @@ class SearchResult:
     chunk_type: str = ""
     parent_chunk_id: str = ""
     knowledge_source: str = ""  # 文档级来源，与原文定位使用的 URL 独立。
-    chunk_metadata: JsonValue = None
+    chunk_metadata: JsonValue | bytes = None
     context_header: str = ""
     matched_content: str = ""  # 实际命中的索引行，可为派生问题。
     knowledge_base_id: str = ""
@@ -185,7 +234,8 @@ class SearchResult:
             primary_source.knowledge_base_id, primary_source.knowledge_id, primary_source.chunk_id
         ):
             raise ValueError("primary_source must identify the original chunk of the search hit")
-        return cls(
+        result_type = ImageSearchResult if cls is SearchResult and primary_source.image_info else cls
+        return result_type(
             primary_source=primary_source,
             knowledge_title=knowledge_title,
             knowledge_source=knowledge_source,
@@ -195,6 +245,14 @@ class SearchResult:
             matched_content=hit.content,
             metadata=None if metadata is None else metadata.copy(),
         )
+
+    @property
+    def image_info(self) -> str:
+        return self.primary_source.image_info if self.primary_source else ""
+
+    @property
+    def matched_images(self) -> tuple[MatchedImage, ...]:
+        return ()
 
     @property
     def citable_sources(self) -> tuple[SearchResult, ...]:
@@ -214,6 +272,25 @@ class SearchResult:
             self, content=content, content_rewritten=True, sub_chunk_id=sub_chunk_id,
             citation_sources=citation_sources, source_locators=None,
         )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ImageSearchResult(SearchResult):
+    image_info: str = ""
+    matched_images: tuple[MatchedImage, ...] = ()
+
+    @classmethod
+    def from_result(cls, result: SearchResult) -> ImageSearchResult:
+        """Promote a text projection only when image fields must be stored."""
+        if isinstance(result, ImageSearchResult):
+            return result
+        values = {f.name: getattr(result, f.name) for f in fields(SearchResult)}
+        return cls(**values, image_info=result.image_info, matched_images=result.matched_images)
+
+    def __post_init__(self) -> None:
+        if self.primary_source is not None and not self.id:
+            object.__setattr__(self, "image_info", self.primary_source.image_info)
+        SearchResult.__post_init__(self)
 
 
 def _citation_locators(sources: tuple[SearchResult, ...] | None) -> SourceLocators | None:

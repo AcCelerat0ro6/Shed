@@ -6,13 +6,15 @@ from typing import Protocol
 
 
 class QueryIntent(StrEnum):
-    """自然语言请求的七种意图。未识别的请求以空标签进入知识库检索。"""
+    """自然语言请求的九种意图。未识别的请求以空标签进入知识库检索。"""
 
     GREETING = "greeting"
     SUMMARIZE = "summarize"  # 总结对话历史。
     KB_SEARCH = "kb_search"
+    WEB_SEARCH = "web_search"
     CLARIFICATION = "clarification"  # 先查知识库消歧，证据仍不足时再追问。
     FOLLOW_UP = "follow_up"  # 仅凭已有对话可回答的追问。
+    IMAGE_ONLY = "image_only"
     DOC_ONLY = "doc_only"  # 仅处理本轮提供的正文或附件。
     CHITCHAT = "chitchat"
     UNKNOWN = ""
@@ -53,7 +55,10 @@ class IntentDecision:
 
     @property
     def needs_retrieval(self) -> bool:
-        return normalize_query_intent(self.action).needs_kb_retrieval()
+        intent = normalize_query_intent(self.action)
+        if intent == QueryIntent.WEB_SEARCH:
+            return IntentSource.WEB in self.sources
+        return intent.needs_kb_retrieval()
 
 
 class IntentRecognizer(Protocol):

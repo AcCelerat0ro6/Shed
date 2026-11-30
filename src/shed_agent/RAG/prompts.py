@@ -59,7 +59,7 @@ class RagPrompts:
         ):
             content = read_default(group, template_id)["content"]
             data[group] = data[template_id] = content
-        for group in ("intent_prompts", "system_prompt", "fallback"):
+        for group in ("intent_prompts", "system_prompt", "fallback", "qa"):
             entries = yaml.safe_load(directory.joinpath(f"{group}.yaml").read_text(encoding="utf-8"))
             if not isinstance(entries, dict) or data.keys() & entries.keys():
                 raise ValueError(f"Invalid or duplicate template keys in {group}.yaml")
@@ -107,11 +107,16 @@ class RagPrompts:
             **values, "language": _REWRITE_LANGUAGES.get(locale.lower(), locale),
             "query": f"{search.query_text}\n\n{attachments}",
         }
+        image_count = len(request.images or ()) or int(bool(request.query_image))
+        if image_count:
+            defaults["query"] += f'\n\n<images_uploaded count="{image_count}" />'
+        system_default = self.templates["rewrite.system"]
+        user_default = self.templates["rewrite.user"]
+        system = request.rewrite_prompt_system or system_default
+        user = request.rewrite_prompt_user or user_default
         return (
-            _render(request.rewrite_prompt_system, values) if request.rewrite_prompt_system
-            else _render(self.templates["rewrite.system"], defaults),
-            _render(request.rewrite_prompt_user, values) if request.rewrite_prompt_user
-            else _render(self.templates["rewrite.user"], defaults),
+            _render(system, defaults if system == system_default else values),
+            _render(user, defaults if user == user_default else values),
         )
 
     def render_context(self, request: PipelineRequest, results: Sequence[SearchResult]) -> str:

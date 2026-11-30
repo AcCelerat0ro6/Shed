@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import math
+from dataclasses import asdict, dataclass, field, fields, replace
 from enum import StrEnum
 from typing import Literal
 
 from .. import search
+from ..imageprep import decode_query_image
 from ..retriever_config import MAX_REQUESTED_RESULTS
 
 
@@ -30,10 +32,13 @@ class RerankOptions:
         """对应 Go Validate；未提供选项时没有待校验的值。"""
         if self is None:
             return
-        if self.top_k < 0:
-            raise ValueError("rerank.top_k must not be negative")
+        self._validate_nonnegative_top_k()
         if self.top_k > MAX_REQUESTED_RESULTS:
             raise ValueError(f"rerank.top_k must not exceed {MAX_REQUESTED_RESULTS}")
+
+    def _validate_nonnegative_top_k(self) -> None:
+        if self.top_k < 0:
+            raise ValueError("rerank.top_k must not be negative")
 
     def to_dict(self) -> dict[str, object]:
         """按 Go JSON 标签生成请求，保留显式 false 和零分阈值。"""
@@ -47,6 +52,14 @@ class RerankOptions:
         if self.threshold is not None:
             result["threshold"] = self.threshold
         return result
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PipelineRerankOptions(RerankOptions):
+    """Trusted conversation configuration without the public request limit."""
+
+    def validate(self) -> None:
+        self._validate_nonnegative_top_k()
 
 
 def is_rerank_enabled(options: RerankOptions | None) -> bool:
@@ -71,8 +84,24 @@ RERANK_MODEL_SOURCE_TENANT = "tenant"
 RERANK_MODEL_SOURCE_AUTO = "auto"
 
 
+def score_text(value: float) -> str:
+    """观测字段使用与 Go 一致的非有限数值拼写。"""
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "+Inf" if value > 0 else "-Inf"
+    return str(value).removesuffix(".0")
+
+
+class _ImageRerankCounters:
+    # Slots keep the legacy dataclass field list intact for asdict() callers.
+    __slots__ = ("images_scored", "images_kept")
+    images_scored: int
+    images_kept: int
+
+
 @dataclass(slots=True, kw_only=True)
-class RerankDiagnostics:
+class RerankDiagnostics(_ImageRerankCounters):
     """记录模型来源、请求阈值与实际阈值，以及最终排序的原因。"""
 
     applied: bool = False
@@ -86,12 +115,35 @@ class RerankDiagnostics:
     result_count: int = 0
     error: str = ""
 
+    def __post_init__(self) -> None:
+        if not hasattr(self, "images_scored"):
+            self.images_scored = 0
+        if not hasattr(self, "images_kept"):
+            self.images_kept = 0
+
     def to_dict(self) -> dict[str, object]:
         payload = asdict(self)
+        for key in ("threshold", "effective_threshold", "top_score"):
+            if not math.isfinite(payload[key]):
+                payload[key] = score_text(payload[key])
         for key in ("model_id", "model_source", "error"):
             if payload[key] == "":
                 del payload[key]
+        for key in ("images_scored", "images_kept"):
+            count = getattr(self, key)
+            if count:
+                payload[key] = count
+            else:
+                payload.pop(key, None)
         return payload
+
+
+@dataclass(slots=True, kw_only=True)
+class ImageRerankDiagnostics(RerankDiagnostics):
+    """Keeps the image constructor and dataclass fields for existing callers."""
+
+    images_scored: int = 0
+    images_kept: int = 0
 
 
 @dataclass(slots=True, kw_only=True)
@@ -122,6 +174,20 @@ class KnowledgeSearchOptions:
     parent_slot_aggregation: bool = False  # 开启后同一父块的子块合计占一个 top-k 名额。
     rerank: RerankOptions | None = None
 
+    def with_encoded_query_image(self, raw: str) -> ImageKnowledgeSearchOptions:
+        """Decode the wire image while preserving the request's retrieval overrides."""
+        data, media_type = decode_query_image(raw)
+        if isinstance(self, ImageKnowledgeSearchOptions):
+            return replace(self, query_image=data, query_image_media_type=media_type)
+        values = {item.name: getattr(self, item.name) for item in fields(KnowledgeSearchOptions)}
+        return ImageKnowledgeSearchOptions(**values, query_image=data, query_image_media_type=media_type)
+
     @property
     def rerank_enabled(self) -> bool:
         return self.rerank is None or self.rerank.is_enabled
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ImageKnowledgeSearchOptions(KnowledgeSearchOptions):
+    query_image: bytes = field(default=b"", repr=False)
+    query_image_media_type: str = ""
