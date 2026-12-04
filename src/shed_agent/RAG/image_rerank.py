@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from .image_evidence import KEPT_BY_IMAGE_VECTOR as KEPT_BY_IMAGE_VECTOR
+from .image_evidence import METADATA_KEPT_BY as METADATA_KEPT_BY
 from .image_evidence import image_infos
 from .imageprep import ImageLimits, PreparedImage, prepare_image
 from .search import SearchResult
@@ -23,8 +25,6 @@ MAX_IMAGE_BYTES = 32 << 20
 PICTORIAL_OCR_RUNES = 200
 MAX_KEPT_IMAGES = 2
 IMAGE_LOAD_CONCURRENCY = 4
-METADATA_KEPT_BY = "kept_by"
-KEPT_BY_IMAGE_VECTOR = "image_vector"
 
 
 class ErrImagesUnsupported(RuntimeError):

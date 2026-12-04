@@ -2,57 +2,23 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, ClassVar
+from dataclasses import dataclass, field, fields
+from typing import TYPE_CHECKING
 
-from ..type.chatmanage import ChatManage, EventType
-from ..type.qa import ExecutionContext
-from .events import EventManager, Next, Plugin, PluginError
+from ..type.chatmanage import EventType
+from .events import EventManager, Plugin, StagePlugin
+from .filter_top_k import PluginFilterTopK as PluginFilterTopK
+from .merge import PluginMerge as PluginMerge
+from .rerank import PluginRerank as PluginRerank
+from .search import PluginSearch as PluginSearch, PluginSearchParallel as PluginSearchParallel
 
 if TYPE_CHECKING:
-    from ..knowledgebase_search_rerank import RerankModelService
     from ..qa_config import ConversationConfig
     from ..qa_resolution import QAKnowledgeBaseRepository, QAModelService
-    from ..search import ContextMerger, DocumentSearch
     from ..search_result_repository import SearchChunkRepository, SearchKnowledgeRepository
-    from ..session_knowledge_qa import KnowledgeQAService
 
 # Host services whose contracts are outside this RAG package remain opaque until
 # their plugin is implemented. Event dispatch never inspects these dependencies.
-
-
-class StagePlugin(ABC):
-    events: ClassVar[tuple[EventType, ...]]
-
-    def activation_events(self) -> tuple[EventType, ...]:
-        return self.events
-
-    @abstractmethod
-    async def on_event(self, ctx: ExecutionContext, event: EventType, chat: ChatManage, next: Next) -> PluginError | None:
-        """Dispatch or short-circuit the next handler. Implemented by the supplied plugin."""
-
-
-@dataclass(kw_only=True)
-class PluginSearch(StagePlugin):
-    knowledge_base_service: DocumentSearch
-    knowledge_service: SearchKnowledgeRepository
-    chunk_service: ContextMerger
-    config: ConversationConfig
-    web_search_service: object
-    session_service: KnowledgeQAService
-    web_search_state_service: object
-    web_search_provider_repo: object
-
-    events = (EventType.CHUNK_SEARCH,)
-
-
-@dataclass(kw_only=True)
-class PluginRerank(StagePlugin):
-    model_service: RerankModelService
-    kb_service: QAKnowledgeBaseRepository
-
-    events = (EventType.CHUNK_RERANK,)
 
 
 @dataclass(kw_only=True)
@@ -60,14 +26,6 @@ class PluginWebFetch(StagePlugin):
     web_search: object
 
     events = (EventType.WEB_FETCH,)
-
-
-@dataclass(kw_only=True)
-class PluginMerge(StagePlugin):
-    chunk_repo: SearchChunkRepository
-    chunk_service: ContextMerger
-
-    events = (EventType.CHUNK_MERGE,)
 
 
 @dataclass(kw_only=True)
@@ -90,10 +48,6 @@ class PluginChatCompletionStream(StagePlugin):
     model_service: QAModelService
 
     events = (EventType.CHAT_COMPLETION_STREAM,)
-
-
-class PluginFilterTopK(StagePlugin):
-    events = (EventType.FILTER_TOP_K,)
 
 
 @dataclass(kw_only=True)
@@ -140,23 +94,6 @@ class PluginSearchEntity(StagePlugin):
 
 
 @dataclass(kw_only=True)
-class PluginSearchParallel(StagePlugin):
-    knowledge_base_service: DocumentSearch
-    knowledge_service: SearchKnowledgeRepository
-    config: ConversationConfig
-    web_search_service: object
-    session_service: KnowledgeQAService
-    chunk_repo: SearchChunkRepository
-    knowledge_repo: SearchKnowledgeRepository
-    search_plugin: PluginSearch
-    graph_repo: object | None = None
-    search_entity_plugin: PluginSearchEntity | None = None
-    additional_recall_plugins: tuple[Plugin, ...] = ()
-
-    events = (EventType.CHUNK_SEARCH_PARALLEL,)
-
-
-@dataclass(kw_only=True)
 class PluginWikiBoost(StagePlugin):
     kb_service: QAKnowledgeBaseRepository
 
@@ -172,7 +109,7 @@ class PluginMemoryAffinity(StagePlugin):
 
 @dataclass(slots=True, kw_only=True)
 class PipelinePlugins:
-    """Only supplied implementations are registered; graph bindings are opt-in."""
+    """Register the final filter and any supplied stage implementations."""
 
     search: PluginSearch | None = None
     rerank: PluginRerank | None = None
@@ -181,7 +118,7 @@ class PipelinePlugins:
     into_chat_message: PluginIntoChatMessage | None = None
     chat_completion: PluginChatCompletion | None = None
     chat_completion_stream: PluginChatCompletionStream | None = None
-    filter_top_k: PluginFilterTopK | None = None
+    filter_top_k: PluginFilterTopK | None = field(default_factory=PluginFilterTopK)
     query_understand: PluginQueryUnderstand | None = None
     load_history: PluginLoadHistory | None = None
     memory_recall: PluginMemoryRecall | None = None

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal, Protocol
@@ -85,6 +85,16 @@ class SearchTarget:
     knowledge_base_id: str
     knowledge_ids: tuple[str, ...] = ()
     disable_recall_thresholds: bool = False
+
+    def recall_thresholds(self, vector_threshold: float, keyword_threshold: float) -> tuple[float, float]:
+        if self.disable_recall_thresholds:
+            return 0.0, 0.0
+        return vector_threshold, keyword_threshold
+
+
+def has_recall_threshold_override(targets: Sequence[SearchTarget | None]) -> bool:
+    """判断是否存在显式禁用召回阈值的目标范围（对应 WeKnora SearchTargets.HasRecallThresholdOverride）。"""
+    return any(target is not None and target.disable_recall_thresholds for target in targets)
 
 
 class Attachments(Protocol):

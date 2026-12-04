@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import math
+from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from .image_rerank import (
     KEPT_BY_IMAGE_VECTOR, METADATA_KEPT_BY, ImageLoader, kept_images, score_candidates, summarize_selection,
 )
+from .imageprep import ImageLimits, PreparedImage
 from .rerank_passage import enriched_passage, model_passage, tokenize_simple
 from .retrieval_trace import LogTracer, RetrieveTracer
 from .retriever import JsonValue, MatchType
@@ -22,6 +24,9 @@ from .type.rerank import (
     RERANK_MODEL_SOURCE_AUTO, RERANK_MODEL_SOURCE_REQUEST, RERANK_MODEL_SOURCE_TENANT,
     ImageRerankDiagnostics, RerankDiagnostics, RerankOutcome, score_text,
 )
+
+if TYPE_CHECKING:
+    from .knowledgebase_search_storegroup import SearchKnowledgeBase
 
 logger = logging.getLogger(__name__)
 DEFAULT_FALLBACK_MIN_SCORE = 0.15
@@ -157,6 +162,71 @@ class RerankModelService(Protocol):
     async def get_model_by_id(self, model_id: str) -> RerankModel | None: ...
     async def list_models(self) -> Sequence[RerankModel]: ...
     async def get_rerank_model(self, model_id: str) -> Reranker: ...
+
+
+class AbstractReranker(ABC):
+    """重排模型抽象基类（对应 WeKnora rerank.Reranker），由具体模型适配层继承实现。"""
+
+    @abstractmethod
+    async def rerank(self, query: str, documents: Sequence[str]) -> Sequence[RankResult]:
+        """根据文档与查询的相关性打分并返回对应输入下标的重排结果。"""
+
+    @abstractmethod
+    def get_model_name(self) -> str:
+        """返回模型名称。"""
+
+    @abstractmethod
+    def get_model_id(self) -> str:
+        """返回模型唯一标识 ID。"""
+
+    def max_passage_runes(self, query: str) -> int:
+        """返回单条段落的最大字符数限制（对应 PassageLimiter）；返回 0 表示不限制。"""
+        return 0
+
+
+class AbstractImageReranker(AbstractReranker, ABC):
+    """支持多模态图片打分的重排模型抽象基类（对应 WeKnora rerank.ImageReranker）。"""
+
+    @abstractmethod
+    def accepts_images(self) -> bool:
+        """返回当前模型与端点是否支持直接对图片文档打分。"""
+
+    @abstractmethod
+    def image_limits(self) -> ImageLimits:
+        """返回厂商规定的单张图片格式与尺寸限制。"""
+
+    @abstractmethod
+    async def rerank_images(self, query: str, images: Sequence[PreparedImage]) -> Sequence[RankResult]:
+        """以与文本重排一致的分数量纲对图片候选进行打分，返回对应 images 的下标结果。"""
+
+
+class AbstractRerankModelService(ABC):
+    """重排模型服务抽象基类（对应 WeKnora interfaces.ModelService 重排子集），暂不绑定具体模型实现。"""
+
+    @abstractmethod
+    async def get_model_by_id(self, model_id: str) -> RerankModel | None:
+        """按模型 ID 查询重排模型元数据。"""
+
+    @abstractmethod
+    async def list_models(self) -> Sequence[RerankModel]:
+        """列出当前可用的模型元数据。"""
+
+    @abstractmethod
+    async def get_rerank_model(self, model_id: str) -> Reranker:
+        """按模型 ID 获取并初始化对应的重排模型实例。"""
+
+
+def search_result_knowledge_base_ids(results: Sequence[SearchResult | None]) -> tuple[str, ...]:
+    """提取检索结果中去重且保序的非空知识库 ID（对应 WeKnora SearchResultKnowledgeBaseIDs）。"""
+    return tuple(dict.fromkeys(row.knowledge_base_id for row in results if row is not None and row.knowledge_base_id))
+
+
+def question_generation_off_ids(kbs: Sequence[SearchKnowledgeBase | None]) -> set[str]:
+    """返回关闭了问题生成开关的知识库 ID 集合（对应 WeKnora QuestionGenerationOffIDs）。"""
+    return {
+        kb.id for kb in kbs
+        if kb is not None and kb.id and kb.knowledge_base_type != "faq" and not kb.question_generation_enabled
+    }
 
 
 async def resolve_rerank_model(

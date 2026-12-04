@@ -1,5 +1,6 @@
 """Per-stage plugin contracts and event dispatch."""
 
+from .citation_sources import expand_citation_sources
 from .events import (
     ERR_GET_CHAT_MODEL,
     ERR_GET_HISTORY,
@@ -34,8 +35,12 @@ from .plugins import (
     PluginWebFetch,
     PluginWikiBoost,
 )
+from .rerank import ChunkImageReader, RerankKnowledgeBaseService
+from .search import ImageQueryEmbedder, TargetSearchService
+from .web_search import WebSearchClient, WebSearchRequest, WebSearchResult, WebSearchService
 
 __all__ = [
+    "ChunkImageReader",
     "EventManager",
     "Handler",
     "Next",
@@ -58,6 +63,14 @@ __all__ = [
     "PluginSearchParallel",
     "PluginWebFetch",
     "PluginWikiBoost",
+    "RerankKnowledgeBaseService",
+    "ImageQueryEmbedder",
+    "TargetSearchService",
+    "WebSearchClient",
+    "WebSearchRequest",
+    "WebSearchResult",
+    "WebSearchService",
+    "expand_citation_sources",
     "ERR_GET_CHAT_MODEL",
     "ERR_GET_HISTORY",
     "ERR_MODEL_CALL",

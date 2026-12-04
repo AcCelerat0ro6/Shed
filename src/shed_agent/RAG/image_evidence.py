@@ -9,16 +9,20 @@ import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, replace
+from typing import TypeVar
 
 from .retriever import MatchType
 from .imageprep import ImageLimits, prepare_image
 from .search import ImageSearchResult, MatchedImage, SearchResult, SourceLocator
-from .search_result_repository import ImageChildRepository, SearchChunk
+from .search_result_repository import ChunkChildrenRepository, SearchChunk
 
 logger = logging.getLogger(__name__)
 IMAGE_CHILD_TYPES = frozenset({"image_ocr", "image_caption", "image_vector"})
 MAX_CONTEXT_IMAGES = 3
+METADATA_KEPT_BY = "kept_by"
+KEPT_BY_IMAGE_VECTOR = "image_vector"
 VISION_IMAGE_LIMITS = ImageLimits(max_bytes=5_000_000, mime_types=("image/png", "image/jpeg", "image/webp", "image/gif"))
+_SearchHit = TypeVar("_SearchHit", bound=SearchResult | None)
 _MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _HTML_IMAGE = re.compile(r"""<img\b([^>]*?)\ssrc\s*=\s*['"]([^'"]+)['"]([^>]*)>""", re.I | re.ASCII)
 
@@ -83,7 +87,7 @@ def is_image_evidence(row: SearchResult | None) -> bool:
         return False
     metadata = row.metadata or {}
     return (bool(row.matched_images) or row.chunk_type == "image_vector" or
-            metadata.get("image_vector_match") == "true" or metadata.get("kept_by") == "image_vector")
+            metadata.get("image_vector_match") == "true" or metadata.get(METADATA_KEPT_BY) == KEPT_BY_IMAGE_VECTOR)
 
 
 def inherit_image_evidence(kept: SearchResult, dropped: SearchResult | None) -> SearchResult:
@@ -95,10 +99,15 @@ def inherit_image_evidence(kept: SearchResult, dropped: SearchResult | None) -> 
     return replace(kept, matched_images=tuple(refs), metadata={**(kept.metadata or {}), "image_vector_match": "true"})
 
 
-def top_k_keeping_kept(results: Sequence[SearchResult], k: int) -> list[SearchResult]:
-    ranked, kept = [], []
+def is_kept_outside_top_k(row: SearchResult | None) -> bool:
+    return row is not None and bool((row.metadata or {}).get(METADATA_KEPT_BY))
+
+
+def top_k_keeping_kept(results: Sequence[_SearchHit], k: int) -> list[_SearchHit]:
+    ranked: list[_SearchHit] = []
+    kept: list[_SearchHit] = []
     for row in results:
-        if row is not None and (row.metadata or {}).get("kept_by"):
+        if is_kept_outside_top_k(row):
             kept.append(row)
         elif k < 0 or len(ranked) < k:
             ranked.append(row)
@@ -153,6 +162,32 @@ def clear_image_info_text_matching_body(raw: str, recognized: str, chunk_type: s
     return json.dumps([i.to_dict() for i in infos], ensure_ascii=False, separators=(",", ":")) if changed else raw
 
 
+def _image_info_urls(info: ImageInfo) -> set[str]:
+    return set(filter(None, (info.url, info.original_url)))
+
+
+def filter_image_info_by_content_urls(content: str, raw: str) -> str:
+    if not raw:
+        return ""
+    try:
+        infos = image_infos(raw)
+    except ValueError:
+        return ""
+    urls = {match[2] for match in _MARKDOWN_IMAGE.finditer(content)}
+    urls.update(match[2].strip() for match in _HTML_IMAGE.finditer(content))
+    filtered = [info.to_dict() for info in infos if _image_info_urls(info) & urls]
+    return json.dumps(filtered, ensure_ascii=False, separators=(",", ":")) if filtered else ""
+
+
+def prune_markdown_images_by_image_info(content: str, raw: str) -> str:
+    try:
+        allowed = {url for info in image_infos(raw) for url in _image_info_urls(info)} if raw else set()
+    except ValueError:
+        allowed = set()
+    pruned = _MARKDOWN_IMAGE.sub(lambda match: match[0] if match[2] in allowed else "", content)
+    return re.sub(r"\n{3,}", "\n\n", pruned).strip()
+
+
 def enrich_content_with_image_info_for_chat(content: str, raw: str) -> str:
     try:
         infos = image_infos(raw)
@@ -204,12 +239,12 @@ def _with_page_quotes(row: SearchResult, pages: dict[int, str], kb_id: str, know
     return replace(row, source_locators=locs) if locs != row.source_locators else row
 
 
-async def enrich_image_info(repo: ImageChildRepository, results: list[SearchResult]) -> list[SearchResult]:
-    """Read direct children once and text grandchildren once. Disabled rows never contribute evidence."""
-    targets = dict.fromkeys((r.knowledge_base_id, r.knowledge_id, r.id) for r in results
-                            if not r.image_info or (r.source_locators and all(map(_weak_page, r.source_locators))))
+async def _collect_child_evidence(
+    repo: ChunkChildrenRepository, targets: dict[tuple[str, str, str], None], *, require_index_ready: bool,
+    check_cancelled: Callable[[], None] | None = None,
+) -> tuple[dict[tuple[str, str, str], dict[str, ImageInfo]], dict[tuple[str, str, str], dict[int, str]]]:
     if not targets:
-        return results
+        return {}, {}
     infos: dict[tuple[str, str, str], dict[str, ImageInfo]] = defaultdict(dict)
     pages: dict[tuple[str, str, str], dict[int, str]] = defaultdict(dict)
     text_parents: dict[tuple[str, str, str], tuple[str, str, str]] = {}
@@ -239,6 +274,8 @@ async def enrich_image_info(repo: ImageChildRepository, results: list[SearchResu
                 existing.ocr_text = info.ocr_text
 
     async def children(ids: Sequence[str]) -> Sequence[SearchChunk]:
+        if check_cancelled is not None:
+            check_cancelled()
         try:
             return await repo.list_chunks_by_parent_ids(ids)
         except Exception:
@@ -248,9 +285,12 @@ async def enrich_image_info(repo: ImageChildRepository, results: list[SearchResu
     def parent_key(child: SearchChunk) -> tuple[str, str, str]:
         return (child.source.knowledge_base_id, child.source.knowledge_id, child.source.parent_chunk_id or "")
 
+    def usable(child: SearchChunk) -> bool:
+        return child.is_enabled and (not require_index_ready or child.index_status not in {"processing", "failed"})
+
     for child in await children(list(dict.fromkeys(key[2] for key in targets))):
         target = parent_key(child)
-        if target not in targets or not child.is_enabled or child.index_status in {"processing", "failed"}:
+        if target not in targets or not usable(child):
             continue
         if child.chunk_type == "text":
             text_parents[(target[0], target[1], child.source.chunk_id)] = target
@@ -259,8 +299,28 @@ async def enrich_image_info(repo: ImageChildRepository, results: list[SearchResu
     if text_parents:
         for child in await children(list(dict.fromkeys(key[2] for key in text_parents))):
             target = text_parents.get(parent_key(child))
-            if target is not None and child.is_enabled and child.index_status not in {"processing", "failed"}:
+            if target is not None and usable(child):
                 collect(target, child)
+    return infos, pages
+
+
+async def collect_scoped_image_info(
+    repo: ChunkChildrenRepository, targets: dict[tuple[str, str, str], None], *,
+    check_cancelled: Callable[[], None] | None = None,
+) -> dict[tuple[str, str, str], str]:
+    """Collect current image metadata for the matched text children and their descendants."""
+    infos, _ = await _collect_child_evidence(repo, targets, require_index_ready=False, check_cancelled=check_cancelled)
+    return {target: json.dumps([item.to_dict() for item in items.values()], ensure_ascii=False,
+                               separators=(",", ":")) for target, items in infos.items()}
+
+
+async def enrich_image_info(repo: ChunkChildrenRepository, results: list[SearchResult]) -> list[SearchResult]:
+    """Read direct children once and text grandchildren once. Disabled rows never contribute evidence."""
+    targets = dict.fromkeys((r.knowledge_base_id, r.knowledge_id, r.id) for r in results
+                            if not r.image_info or (r.source_locators and all(map(_weak_page, r.source_locators))))
+    if not targets:
+        return results
+    infos, pages = await _collect_child_evidence(repo, targets, require_index_ready=True)
 
     output = []
     for row in results:

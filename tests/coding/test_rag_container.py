@@ -21,7 +21,10 @@ from shed_agent.RAG import (
 
 def test_environment_file_and_overrides(tmp_path):
     example = Path(__file__).resolve().parents[2] / ".env.example"
-    assert RagSettings.from_env({}, env_file=example) == RagSettings()
+    defaults = RagSettings()
+    assert RagSettings.from_env({}, env_file=example) == replace(
+        defaults, elasticsearch=replace(defaults.elasticsearch, index="my_pi_docs"),
+    )
     path = tmp_path / ".env"
     path.write_text("DB_HOST=metadata\nDB_PASSWORD='p@#${literal}'\nELASTICSEARCH_INDEX=from_file", encoding="utf-8")
     config = RagSettings.from_env({"ELASTICSEARCH_INDEX": "from_env"}, env_file=path)
@@ -49,15 +52,18 @@ def test_default_rewrite_template_contract():
     assert set(template["i18n"]) == {"zh-CN", "en-US"}
     system = template["content"]
     intents = re.findall(r"^\d+\. `(\w+)`", system, re.MULTILINE)
-    assert intents == ["greeting", "summarize", "kb_search", "clarification", "follow_up", "doc_only", "chitchat"]
+    assert intents == ["greeting", "summarize", "web_search", "kb_search", "clarification", "follow_up",
+                       "image_only", "doc_only", "chitchat"]
     assert set(intents) == {i.value for i in QueryIntent if i.value}
     assert "when unsure, always choose `kb_search`" in system
-    assert all(label not in system for label in ("image_only", "image_description", "web_search", "## Task 3"))
+    assert "## Task 3: Image Analysis" in system
     schema = system.split("JSON schema:\n")[1].splitlines()[0]
-    assert json.loads(schema) == {"rewrite_query": "string", "intent": "string"}
+    expected_schema = {"rewrite_query": "string", "intent": "string", "image_description": "string"}
+    assert json.loads(schema) == expected_schema
     for line in re.findall(r"^(?:Output|WRONG output): (.+)$", system, re.MULTILINE):
         example = json.loads(line)
-        assert set(example) == {"rewrite_query", "intent"} and example["intent"] in intents
+        assert example.keys() == expected_schema.keys() and example["intent"] in intents
+        assert isinstance(example["image_description"], str)
 
 
 @pytest.mark.parametrize(("language", "name"), [("", "Chinese (Simplified)"), ("zh-CN", "Chinese (Simplified)"), ("en-US", "English")])

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from ..type.chatmanage import ChatManage, EventType
 from ..type.qa import ExecutionContext
@@ -39,6 +40,17 @@ class Plugin(Protocol):
     async def on_event(
         self, ctx: ExecutionContext, event: EventType, chat: ChatManage, next: Next,
     ) -> PluginError | None: ...
+
+
+class StagePlugin(ABC):
+    events: ClassVar[tuple[EventType, ...]]
+
+    def activation_events(self) -> tuple[EventType, ...]:
+        return self.events
+
+    @abstractmethod
+    async def on_event(self, ctx: ExecutionContext, event: EventType, chat: ChatManage, next: Next) -> PluginError | None:
+        """Dispatch or short-circuit the next handler. Implemented by the supplied plugin."""
 
 
 async def _terminal(ctx: ExecutionContext, event: EventType, chat: ChatManage) -> None:

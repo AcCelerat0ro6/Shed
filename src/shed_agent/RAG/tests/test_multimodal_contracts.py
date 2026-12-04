@@ -109,13 +109,14 @@ def test_query_image_through_request_branch_and_recall():
     assert request.query_image == data and request.query_image_media_type == "image/png"
     assert request.search.query_embedding is None
     search = replace(request.search, query_embedding=[.4], query_text="user text")
-    request = RAG.PipelineRequest(search=search, images=["first"], vlm_model_id="vision", chat_model_supports_vision=True)
+    request = replace(request, search=search, images=["first"], vlm_model_id="vision", chat_model_supports_vision=True)
     state = RAG.PipelineState(rewrite_query="new text", context_images=["uri"],
                               context_image_chunk_ids=["c"], image_description="diagram")
     branch = RAG.ChatManage(request=request, state=state).clone()
     params = branch.recall_params()
     params.validate()
-    assert (params.scope, params.vector_threshold, params.match_count) == (scope, .25, 4)
+    assert branch.request.effective_rerank_top_k == 4
+    assert (params.scope, params.vector_threshold, params.match_count) == (scope, .25, 50)
     assert (params.query_image, params.query_image_media_type, params.query_embedding) == (data, "image/png", (.4,))
     assert params.query_text == "new text" and request.images == ("first",)
     assert branch.request.chat_model_supports_vision and branch.request.vlm_model_id == "vision"

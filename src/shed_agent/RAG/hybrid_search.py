@@ -51,6 +51,12 @@ class HybridSearchRecall:
         self._channels = channel_builders(extra_channels)
         self._tracer = tracer if tracer is not None else LogTracer()
 
+    async def get_query_embedding(self, kb_id: str, query_text: str) -> Sequence[float]:
+        return await get_query_embedding(kb_id, query_text, repo=self._repo, model_service=self._models)
+
+    async def get_query_image_embedding(self, kb_id: str, image: bytes) -> Sequence[float]:
+        return await get_query_image_embedding(kb_id, image, repo=self._repo, model_service=self._models)
+
     async def _prepare_query(
         self, kb_id: str, kb_ids: Sequence[str], params: SearchParams,
     ) -> tuple[SearchKnowledgeBase, Sequence[SearchKnowledgeBase], SearchParams, int]:
@@ -72,14 +78,10 @@ class HybridSearchRecall:
         if isinstance(params, ImageSearchParams) and params.query_image and not params.disable_vector_match and needs_embedding:
             if embedding_kb is None:
                 raise ValueError("no embedding model for the query image")
-            embedding = await get_query_image_embedding(
-                embedding_kb.id, params.query_image, repo=self._repo, model_service=self._models,
-            )
+            embedding = await self.get_query_image_embedding(embedding_kb.id, params.query_image)
             params = replace(params, query_embedding=embedding)
         elif needs_embedding and embedding_kb is not None and not params.disable_vector_match:
-            embedding = await get_query_embedding(
-                embedding_kb.id, params.query_text, repo=self._repo, model_service=self._models,
-            )
+            embedding = await self.get_query_embedding(embedding_kb.id, params.query_text)
             params = replace(params, query_embedding=embedding)
         return primary, kbs, params, depth
 

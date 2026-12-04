@@ -1,10 +1,10 @@
-"""依赖迁移文档的检索契约。"""
+"""学术文献多模态检索与 RAG 契约。"""
 
 from .embedder import Embedder, EmbedderPooler, ImageEmbedder
 from .image_evidence import (
     MAX_CONTEXT_IMAGES, VISION_IMAGE_LIMITS, ImageInfo, capture_image_evidence, clear_image_info_text_matching_body,
     context_images, enrich_content_with_image_info_for_chat, enrich_image_info, inherit_image_evidence,
-    is_image_evidence, top_k_keeping_kept,
+    is_image_evidence, is_kept_outside_top_k, top_k_keeping_kept,
 )
 from .imageprep import ImageLimits, PreparedImage, decode_query_image, prepare_image
 from .image_rerank import (
@@ -18,14 +18,16 @@ from .hybrid_search import HybridSearchRecall
 from .hybrid_search_service import HybridSearchService
 from .knowledgebase_search_rerank import (
     COMPOSITE_SCORE_KEY, DEFAULT_FALLBACK_MIN_SCORE, DEFAULT_MAX_CANDIDATES, DEFAULT_MMR_LAMBDA,
+    AbstractImageReranker, AbstractRerankModelService, AbstractReranker,
     PassageLimiter, RankDocument, RankResult, RerankModel, RerankModelService, RerankResult, RerankRunOptions,
-    Reranker, RerankerConfig, RerankerIdentity, composite_score, fallback_min_score, max_passage_runes, pre_boost_score, rerank,
-    rerank_with_indices, select_mmr,
+    Reranker, RerankerConfig, RerankerIdentity, composite_score, fallback_min_score, max_passage_runes, pre_boost_score,
+    question_generation_off_ids, rerank, rerank_with_indices, search_result_knowledge_base_ids, select_mmr,
 )
 from .knowledgebase_search_results import HydratedSearchResult
 from .postgres_search_result_repository import PostgresSearchResultRepository
 from .search_result_repository import (
-    ImageChildRepository, SearchChunk, SearchChunkRepository, SearchKnowledge, SearchKnowledgeRepository, SearchResultRepository,
+    ChunkChildrenRepository, ImageChildRepository, SearchChunk, SearchChunkRepository, SearchKnowledge,
+    SearchKnowledgeRepository, SearchResultRepository,
 )
 from .knowledgebase_search_fanout import CompositeRetrieveEngine, VectorStoreBindingInvalidError, VectorStoreUnavailableError
 from .knowledgebase_search_storegroup import (
@@ -101,6 +103,7 @@ from .store_engine_registry import StoreEngineRegistry
 from .prompts import RagPrompts
 from .settings import ElasticsearchSettings, PostgresSettings, RagSettings
 from .chat_pipeline import (
+    ChunkImageReader,
     EventManager,
     Handler,
     Next,
@@ -123,6 +126,7 @@ from .chat_pipeline import (
     PluginSearchParallel,
     PluginWebFetch,
     PluginWikiBoost,
+    RerankKnowledgeBaseService,
     ERR_GET_CHAT_MODEL,
     ERR_GET_HISTORY,
     ERR_MODEL_CALL,
@@ -133,6 +137,7 @@ from .chat_pipeline import (
     ERR_TEMPLATE_PARSE,
 )
 from .qa_config import ConversationConfig
+from .query_contract import QueryContractError, validate_english_keyword_query, validate_retrieval_query
 from .qa_request import ImageAttachment, QARequestContext
 from .qa_fallback import FallbackModelService, StreamResponse
 from .qa_resolution import (
@@ -141,12 +146,20 @@ from .qa_resolution import (
 from .session_knowledge_qa import KnowledgeQAService, TurnGuard, build_qa_pipeline
 from .type.qa import (
     AgentConfig, Attachments, ChatMessage, ChatResponse, EventBus, EventEmitter, EventHandler, ExecutionContext,
-    History, PipelineContext, QAEvent, QAInput, QARequest, SearchTarget, SummaryConfig,
+    History, PipelineContext, QAEvent, QAInput, QARequest, SearchTarget, SummaryConfig, has_recall_threshold_override,
 )
 from .type.rerank import PipelineRerankOptions
 
 __all__ = [
+    "AbstractImageReranker",
+    "AbstractRerankModelService",
+    "AbstractReranker",
+    "ChunkImageReader",
     "PIPELINES",
+    "RerankKnowledgeBaseService",
+    "has_recall_threshold_override",
+    "question_generation_off_ids",
+    "search_result_knowledge_base_ids",
     "Attachments",
     "ChatMessage",
     "ChatResponse",
@@ -189,6 +202,9 @@ __all__ = [
     "ERR_TEMPLATE_PARSE",
     "AgentConfig",
     "ConversationConfig",
+    "QueryContractError",
+    "validate_retrieval_query",
+    "validate_english_keyword_query",
     "EventBus",
     "EventManager",
     "ExecutionContext",
@@ -234,6 +250,7 @@ __all__ = [
     "enrich_image_info",
     "inherit_image_evidence",
     "is_image_evidence",
+    "is_kept_outside_top_k",
     "as_image_reranker",
     "composite_score",
     "fallback_min_score",
@@ -271,6 +288,7 @@ __all__ = [
     "HydratedSearchResult",
     "IndexInfo",
     "ImageChildRepository",
+    "ChunkChildrenRepository",
     "ImageEmbedder",
     "ImageFileService",
     "ImageInfo",

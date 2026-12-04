@@ -13,6 +13,7 @@ from typing import Protocol
 from .chat_pipeline import EventManager, PipelinePlugins
 from .chat_pipeline.events import ERR_SEARCH_NOTHING, PluginError
 from .chat_pipeline.progress import StageProgress, emit, is_retrieval_stage
+from .chat_pipeline.web_search import DEFAULT_WEB_SEARCH_MAX_RESULTS
 from .knowledgebase_search_rerank import resolve_rerank_model
 from .qa_config import ConversationConfig, apply_agent_overrides, language_name, reasoning_level
 from .qa_fallback import FallbackModelService, event_id, handle_fallback
@@ -54,7 +55,8 @@ class KnowledgeQAService:
         config: ConversationConfig | None = None, event_manager: EventManager | None = None,
         plugins: PipelinePlugins | None = None, tracer: RetrieveTracer | None = None, turn_guard: TurnGuard | None = None,
         fallback_model: FallbackModelService | None = None, default_rerank_model_id: str = "",
-        default_web_search_provider_id: str = "", default_web_search_max_results: int = 10,
+        default_web_search_provider_id: str = "", default_web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS,
+        default_web_search_include_date: bool = False,
     ) -> None:
         self.libraries = libraries
         self.knowledge = knowledge
@@ -68,7 +70,10 @@ class KnowledgeQAService:
         self.fallback_model = fallback_model
         self.default_rerank_model_id = default_rerank_model_id
         self.default_web_search_provider_id = default_web_search_provider_id
-        self.default_web_search_max_results = default_web_search_max_results if default_web_search_max_results > 0 else 10
+        self.default_web_search_max_results = (
+            default_web_search_max_results if default_web_search_max_results > 0 else DEFAULT_WEB_SEARCH_MAX_RESULTS
+        )
+        self.default_web_search_include_date = default_web_search_include_date
         self._response_streams: set[asyncio.Task[None]] = set()
 
     async def knowledge_qa(
@@ -133,11 +138,13 @@ class KnowledgeQAService:
             search_targets=targets, chat_model_id=model_id, summary_config=cfg.summary,
             fallback_strategy=cfg.fallback_strategy or "fixed", fallback_response=cfg.fallback_response,
             fallback_prompt=cfg.fallback_prompt, enable_rewrite=cfg.enable_rewrite,
-            enable_rerank=cfg.enable_rerank, intent_system_prompts=dict(cfg.intent_system_prompts),
+            enable_rerank=cfg.enable_rerank, rerank_top_k=cfg.rerank_top_k,
+            intent_system_prompts=dict(cfg.intent_system_prompts),
             enable_query_expansion=cfg.enable_query_expansion, rewrite_prompt_system=cfg.rewrite_prompt_system,
             rewrite_prompt_user=cfg.rewrite_prompt_user, web_search_enabled=web,
             web_search_provider_id=(agent.web_search_provider_id if agent else "") or self.default_web_search_provider_id,
             web_search_max_results=self.default_web_search_max_results,
+            web_search_include_date=self.default_web_search_include_date,
             web_fetch_enabled=bool(agent and agent.web_fetch_enabled),
             web_fetch_top_n=agent.web_fetch_top_n if agent and agent.web_fetch_top_n > 0 else 3,
             images=req.image_urls, chat_model_supports_vision=bool(model and model.supports_vision),
@@ -192,8 +199,10 @@ class KnowledgeQAService:
                     understand = await StageProgress.begin(ctx, chat, "query_understand", stage_start)
                 if retrieval is None and is_retrieval_stage(stage, chat):
                     retrieval = await StageProgress.begin(ctx, chat, "knowledge_search", stage_start)
-                if stage == EventType.CHAT_COMPLETION_STREAM and chat.state.merge_result:
-                    await emit(ctx, chat, "references", {"references": chat.state.merge_result}, event_id("references"))
+                if stage == EventType.CHAT_COMPLETION_STREAM:
+                    references = [row for row in chat.state.merge_result or () if row is not None]
+                    if references:
+                        await emit(ctx, chat, "references", {"references": references}, event_id("references"))
                 error = await self.event_manager.trigger(ctx, stage, chat)
                 if stage == EventType.QUERY_UNDERSTAND:
                     last = next((candidate for candidate in reversed(event_list) if is_retrieval_stage(candidate, chat)), None)

@@ -13,9 +13,10 @@ from shed_agent.RAG.type.chatmanage import (
 @pytest.mark.parametrize(("label", "intent", "retrieves"), [
     (" KB-Search ", QueryIntent.KB_SEARCH, True),
     ("clarification", QueryIntent.CLARIFICATION, True),
-    *[(label, QueryIntent.UNKNOWN, True) for label in ("", "unexpected", "web_search", "image_only", None, {})],
+    *[(label, QueryIntent.UNKNOWN, True) for label in ("", "unexpected", None, {})],
     *[(i.value, i, False) for i in (
-        QueryIntent.GREETING, QueryIntent.CHITCHAT, QueryIntent.FOLLOW_UP, QueryIntent.DOC_ONLY, QueryIntent.SUMMARIZE,
+        QueryIntent.GREETING, QueryIntent.CHITCHAT, QueryIntent.FOLLOW_UP, QueryIntent.IMAGE_ONLY,
+        QueryIntent.DOC_ONLY, QueryIntent.SUMMARIZE,
     )],
 ])
 def test_routing(label, intent, retrieves):
@@ -24,6 +25,16 @@ def test_routing(label, intent, retrieves):
     state = PipelineState(intent=intent)
     assert ChatManage(state=state).needs_retrieval() is retrieves
     assert ChatManage(request=PipelineRequest(web_search_enabled=True), state=state).needs_retrieval() is retrieves
+
+
+def test_web_search_intent_requires_an_enabled_web_source():
+    intent = QueryIntent.WEB_SEARCH
+    assert normalize_query_intent("web_search") is intent
+    assert not IntentDecision(action=intent).needs_retrieval
+    assert IntentDecision(action=intent, sources=frozenset({IntentSource.WEB})).needs_retrieval
+    state = PipelineState(intent=intent)
+    assert not ChatManage(state=state).needs_retrieval()
+    assert ChatManage(request=PipelineRequest(web_search_enabled=True), state=state).needs_retrieval()
 
 
 def test_explicit_tool_and_unclassified_requests_retrieve():

@@ -104,12 +104,13 @@ def test_chain_snapshot_order_short_circuit_and_missing_listener():
     asyncio.run(run())
 
 
-def test_request_defaults_scope_and_event_order():
+@pytest.mark.parametrize("web_options", [{}, {"default_web_search_include_date": True}])
+def test_request_defaults_scope_and_event_order(web_options):
     async def run():
         bus, seen, spans = Bus(), [], []
         tracer = Mock()
         tracer.start_span.side_effect = lambda name, *_: spans.append(name) or Mock(span_name=name)
-        svc = service(tracer=tracer)
+        svc = service(tracer=tracer, **web_options)
         async def handle(ctx, stage, chat, next):
             assert ctx.session_id == "session"
             span = current_retrieve_span.get()
@@ -143,9 +144,11 @@ def test_request_defaults_scope_and_event_order():
         assert (cm.request.max_rounds, cm.request.search.match_count, cm.request.search.vector_threshold,
                 cm.request.search.keyword_threshold) == (5, 30, 0.2, 0.3)
         assert cm.request.search.rerank.model_id == "rank" and cm.request.search.rerank.top_k == 30
+        assert cm.request.rerank_top_k == cm.request.effective_rerank_top_k == 30
         assert cm.request.search.rerank.threshold == 0.3 and cm.request.summary_config.max_completion_tokens == 1024
         assert (cm.request.enable_rewrite, cm.request.enable_query_expansion, cm.request.web_fetch_top_n,
                 cm.request.web_search_max_results, cm.request.fallback_strategy) == (True, True, 3, 10, "model")
+        assert cm.request.web_search_include_date is web_options.get("default_web_search_include_date", False)
         assert [v.type for v in bus.events] == ["tool_call", "tool_result", "tool_call", "tool_result", "references"]
         assert all(event.request_id == "request" for event in bus.events)
         assert bus.events[2].data["tool_call_id"] == bus.events[3].data["tool_call_id"]
@@ -183,6 +186,7 @@ def test_pure_chat_agent_overrides_turn_guard_and_input():
         assert cm.request.summary_config.thinking and cm.request.summary_config.reasoning_effort == "high"
         assert cm.request.web_search_max_results == 5 and cm.request.search.match_count == 10
         assert cm.request.search.vector_threshold == 0.5 and cm.request.search.rerank.top_k == 5
+        assert cm.request.rerank_top_k == cm.request.effective_rerank_top_k == 5
         await svc.knowledge_qa(ExecutionContext(), replace(req, turn_lease_held=True))
         assert leases == ["hold", "release"]
         with pytest.raises(ValueError, match="not configured"):
@@ -467,7 +471,8 @@ def test_shared_prompts_and_trusted_rerank_config(monkeypatch):
         ))
         req = cm.request
         assert req.language == "English" and not req.enable_rerank and not req.search.rerank.is_enabled
-        assert req.search.rerank.top_k == 400 and E.CHUNK_RERANK in build_qa_pipeline(req)
+        assert req.search.rerank.top_k == req.rerank_top_k == req.effective_rerank_top_k == 400
+        assert E.CHUNK_RERANK in build_qa_pipeline(req)
         svc.models.list_models.assert_not_awaited()
         assert cfg.summary.max_input_chars == 8192 and cfg.summary.repeat_penalty == 1.0
         with pytest.raises(ValueError, match="must not exceed"):

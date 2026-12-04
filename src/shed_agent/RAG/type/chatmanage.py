@@ -9,11 +9,11 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Self
 
-from ..retriever_config import MAX_REQUESTED_RESULTS
-from ..search import ImageSearchParams, SearchParams, SearchResult
+from ..retriever_config import MAX_REQUESTED_RESULTS, RetrievalConfig
+from ..search import ImageSearchParams, SearchParams, SearchResultList
 from .intent import QueryIntent, normalize_query_intent
 from .qa import Attachments, ChatResponse, History, PipelineContext, SearchTarget, SummaryConfig
-from .rerank import ImageKnowledgeSearchOptions, KnowledgeSearchOptions, RerankDiagnostics
+from .rerank import ImageKnowledgeSearchOptions, KnowledgeSearchOptions, PipelineRerankOptions, RerankDiagnostics
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -43,6 +43,7 @@ class PipelineRequest:
     intent_prompt_overrides: dict[str, str] = field(default_factory=dict)
     intent_system_prompts: dict[str, str] = field(default_factory=dict)
     enable_rerank: bool = True
+    rerank_top_k: int | None = None  # 已解析的最终证据条数，与 search.match_count 的召回深度独立。
     parent_slot_aggregation: bool = False
     citation_enabled: bool | None = None
     enable_rewrite: bool = False
@@ -53,6 +54,7 @@ class PipelineRequest:
     web_search_enabled: bool = False
     web_search_provider_id: str = ""
     web_search_max_results: int = 0
+    web_search_include_date: bool = False
     web_fetch_enabled: bool = False
     web_fetch_top_n: int = 0
     language: str = ""
@@ -96,15 +98,30 @@ class PipelineRequest:
             raise ValueError("disable_vector_match and disable_keywords_match cannot both be true")
         overrides = {name: value for name in ("vector_threshold", "keyword_threshold")
                      if (value := getattr(options, name)) is not None}
-        if options.match_count > 0:
-            overrides["match_count"] = options.match_count
+        defaults = RetrievalConfig()
+        inherited_top_k = search.rerank.top_k if search.rerank is not None else 0
+        requested_top_k = options.rerank.top_k if options.rerank is not None else 0
+        top_k = requested_top_k or options.match_count
+        if top_k == 0 and not isinstance(options.rerank, PipelineRerankOptions):
+            top_k = inherited_top_k or defaults.get_effective_rerank_top_k()
+        embedding_top_k = search.match_count if search.match_count > 0 else defaults.get_effective_embedding_top_k()
         rerank = search.rerank if options.rerank is None else options.rerank
-        search = replace(search, **overrides, rerank=rerank,
+        search = replace(search, **overrides, match_count=max(embedding_top_k, top_k), rerank=rerank,
                          disable_keywords_match=options.disable_keywords_match, disable_vector_match=options.disable_vector_match)
         image = options if isinstance(options, ImageKnowledgeSearchOptions) else None
-        return cls(search=search, parent_slot_aggregation=options.parent_slot_aggregation,
+        return cls(search=search, rerank_top_k=top_k, parent_slot_aggregation=options.parent_slot_aggregation,
                    query_image=image.query_image or None if image else None,
                    query_image_media_type=image.query_image_media_type if image else "")
+
+    @property
+    def effective_rerank_top_k(self) -> int:
+        """读取已有的结果上限。知识检索和对话入口各自提供默认值。"""
+        if self.rerank_top_k is not None:
+            return self.rerank_top_k
+        options = self.search.rerank
+        if options is not None and (options.top_k > 0 or isinstance(options, PipelineRerankOptions)):
+            return options.top_k
+        return max(0, self.search.match_count)
 
     def citations_enabled(self) -> bool:
         """控制向模型展示的引用标注。各阶段结果始终可保留原文出处。"""
@@ -150,10 +167,12 @@ class PipelineState:
     image_description: str = ""
     intent: QueryIntent = QueryIntent.UNKNOWN
     # None 表示阶段尚未产出结果，空列表表示已经执行但没有命中。
-    search_result: list[SearchResult] | None = None
-    rerank_result: list[SearchResult] | None = None
-    merge_result: list[SearchResult] | None = None
+    search_result: SearchResultList | None = None
+    rerank_result: SearchResultList | None = None
+    merge_result: SearchResultList | None = None
     rendered_contexts: str = ""
+    # 直接调用召回阶段时，运行中解析的目标供后续阶段使用。
+    resolved_search_targets: tuple[SearchTarget, ...] = ()
     truncation: RetrievalTruncation | None = None
     rerank_diagnostics: RerankDiagnostics | None = None
     entity: list[str] = field(default_factory=list)
@@ -194,8 +213,10 @@ class ChatManage:
 
     def clone(self) -> ChatManage:
         """保留请求、查询理解和已渲染文本。每个分支独立产生结果、诊断和截断记录。"""
+        # Attachments 由宿主管理，分支共享这个只读接口及其底层资源。
+        attachments = self.request.attachments
         return ChatManage(
-            request=deepcopy(self.request),
+            request=deepcopy(self.request, {id(attachments): attachments}),
             state=PipelineState(
                 rewrite_query=self.state.rewrite_query,
                 intent=self.state.intent,

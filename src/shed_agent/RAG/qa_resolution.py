@@ -108,13 +108,15 @@ async def resolve_knowledge_bases(req: QARequest, libraries: QAKnowledgeBaseRepo
 
 
 async def build_search_targets(
-    kb_ids: tuple[str, ...], knowledge_ids: tuple[str, ...], knowledge: SearchKnowledgeRepository,
+    kb_ids: tuple[str, ...], knowledge_ids: tuple[str, ...], knowledge: SearchKnowledgeRepository | None,
 ) -> tuple[SearchTarget, ...]:
     kb_ids = unique_ids(kb_ids)
     knowledge_ids = unique_ids(knowledge_ids)
     full = set(kb_ids)
     targets = [SearchTarget("knowledge_base", kb) for kb in kb_ids]
     if knowledge_ids:
+        if knowledge is None:
+            raise ValueError("explicit knowledge IDs require a knowledge repository or resolved search targets")
         try:
             versions = await knowledge.get_knowledge_by_ids(knowledge_ids)
         except Exception:

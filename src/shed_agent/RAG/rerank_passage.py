@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .image_evidence import image_infos
@@ -147,13 +148,19 @@ def model_passage(result: SearchResult, enriched: str) -> str:
     return "\n\n".join(filter(None, (result.knowledge_title.strip(), result.context_header.strip(), enriched)))
 
 
+def chinese_search_words(text: str) -> Iterable[str]:
+    try:
+        import jieba
+    except ModuleNotFoundError as error:
+        if error.name != "jieba":
+            raise
+        # Keep intact runs when the optional segmenter is absent to avoid matching on isolated characters.
+        return text.split()
+    return jieba.cut_for_search(text, HMM=True)
+
+
 def tokenize_simple(text: str) -> set[str]:
     text = text.strip().lower()
-    if _HAN.search(text):
-        import jieba
-
-        words = jieba.cut_for_search(text, HMM=True)
-    else:
-        words = iter(text.split())
+    words = chinese_search_words(text) if _HAN.search(text) else text.split()
     return {word for token in words if len(word := token.strip()) > 1
             and any(not c.isspace() and unicodedata.category(c)[0] not in "PS" for c in word)}

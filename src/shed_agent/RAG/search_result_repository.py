@@ -136,7 +136,10 @@ class SearchResultRepository(SearchKnowledgeRepository, SearchChunkRepository, P
 
 
 @runtime_checkable
-class ImageChildRepository(Protocol):
-    """Optional on text-only repositories. Return current, non-deleted children for a batch of parents."""
+class ChunkChildrenRepository(Protocol):
+    """Read current children by parent ID for sibling citations and image enrichment."""
 
     async def list_chunks_by_parent_ids(self, parent_ids: Sequence[str]) -> Sequence[SearchChunk]: ...
+
+
+ImageChildRepository = ChunkChildrenRepository

@@ -64,7 +64,7 @@ def test_retained_search_result_zero_values():
         "match_type": 0, "sub_chunk_id": None, "metadata": None, "chunk_type": "", "parent_chunk_id": "",
         "knowledge_source": "", "chunk_metadata": None, "context_header": "", "matched_content": "",
         "knowledge_base_id": "", "source_locators": None, "content_revision": 0, "content_rewritten": False,
-        "primary_source": None,
+        "primary_source": None, "sub_chunk_ids_are_matches": False,
     }
     assert SearchResult(chunk_index=2, seq=9).seq == 9
     assert SearchResult(metadata={}).metadata == {}

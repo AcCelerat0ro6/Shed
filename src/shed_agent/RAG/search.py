@@ -188,7 +188,7 @@ class SearchResult:
     score: float = 0.0
     vector_score: float = 0.0
     match_type: MatchType = MatchType.EMBEDDING  # Go 枚举零值。
-    sub_chunk_id: tuple[str, ...] | None = None  # Go 字段名为单数，值为参与合并的分块 ID 列表。
+    sub_chunk_id: tuple[str, ...] | None = None  # Go 字段名为单数，值为与结果相关的分块 ID 列表。
     # 依赖迁移文档的元数据包含 package（包名）、version（版本）和 doc_type（文档类型）。
     metadata: dict[str, str] | None = None
     chunk_type: str = ""
@@ -202,6 +202,7 @@ class SearchResult:
     content_revision: int = 0
     content_rewritten: bool = False
     primary_source: CitationSource | None = None  # 项目扩展，保留扩展前的分块原文和 URL。
+    sub_chunk_ids_are_matches: bool = field(default=False, repr=False)  # 父块槽位记录的命中，未用于拼接正文。
 
     def __post_init__(self) -> None:
         source = self.primary_source
@@ -217,11 +218,11 @@ class SearchResult:
             }
             for name, value in original_fields.items():
                 object.__setattr__(self, name, value)
-        inferred_rewrite = bool(self.sub_chunk_id) and not self.content_rewritten
+        inferred_rewrite = bool(self.sub_chunk_id) and not self.sub_chunk_ids_are_matches and not self.content_rewritten
         if inferred_rewrite:
             object.__setattr__(self, "content_rewritten", True)
-        if inferred_rewrite or (self.content_rewritten and (source is not None or self.citation_sources is not None)):
-            # 从命中组装结果时，不能将主块的坐标沿用为扩展正文的坐标。
+        if inferred_rewrite or (self.content_rewritten and self.citation_sources is not None):
+            # 引文就绪时从各原文汇集位置。显式传入的合并定位也可在引文回查前保留。
             object.__setattr__(self, "source_locators", _citation_locators(self.citation_sources))
 
     @classmethod
@@ -270,14 +271,20 @@ class SearchResult:
         """组装已扩展的结果，从调用方核实的原文来源汇集定位，保留首次出现的顺序。"""
         return replace(
             self, content=content, content_rewritten=True, sub_chunk_id=sub_chunk_id,
-            citation_sources=citation_sources, source_locators=None,
+            sub_chunk_ids_are_matches=False, citation_sources=citation_sources, source_locators=None,
         )
+
+
+# Stages may receive sparse candidate lists from a host plugin. Keep ordinary result lists writable as before.
+SearchResultList: TypeAlias = list[SearchResult] | list[SearchResult | None]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ImageSearchResult(SearchResult):
     image_info: str = ""
     matched_images: tuple[MatchedImage, ...] = ()
+    # Storage references exposed by the original citation bodies after scoping images in the merged body.
+    evidence_handles: tuple[str, ...] = ()
 
     @classmethod
     def from_result(cls, result: SearchResult) -> ImageSearchResult:
@@ -293,13 +300,30 @@ class ImageSearchResult(SearchResult):
         SearchResult.__post_init__(self)
 
 
+def merge_source_locators(a: SourceLocators | None, b: SourceLocators | None) -> SourceLocators | None:
+    if not b:
+        return a
+    if not a:
+        return b
+    # WeKnora's locator equality excludes display titles and anchors, and equates nil and empty bbox.
+    def key(locator: SourceLocator) -> SourceLocator:
+        return replace(locator, title="", anchor="", bbox=locator.bbox or None)
+
+    seen = {key(locator) for locator in a}
+    merged = list(a)
+    for locator in b:
+        identity = key(locator)
+        if identity not in seen:
+            seen.add(identity)
+            merged.append(locator)
+    return tuple(merged)
+
+
 def _citation_locators(sources: tuple[SearchResult, ...] | None) -> SourceLocators | None:
-    locators: dict[SourceLocator, SourceLocator] = {}
+    locators = None
     for source in sources or ():
-        for locator in source.source_locators or ():
-            # 显示标题不参与 WeKnora 的定位判等，保留首次出现的标题。
-            locators.setdefault(replace(locator, title=""), locator)
-    return tuple(locators.values()) or None
+        locators = merge_source_locators(locators, source.source_locators)
+    return locators
 
 
 class ContextMerger(Protocol):

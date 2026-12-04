@@ -15,10 +15,11 @@ from .knowledgebase_search_image import record_candidate_cut
 from .knowledgebase_search_faq import apply_faq_post_processing
 from .knowledgebase_search_fusion import RankedLists, classify_retrieval_results, fuse_or_deduplicate
 from .knowledgebase_search_rerank import (
-    DEFAULT_FALLBACK_MIN_SCORE, RerankModelService, RerankRunOptions, rerank, resolve_rerank_model,
+    DEFAULT_FALLBACK_MIN_SCORE, RerankModelService, RerankRunOptions, question_generation_off_ids, rerank,
+    resolve_rerank_model, search_result_knowledge_base_ids,
 )
 from .knowledgebase_search_results import SearchResultRepository, process_search_results
-from .knowledgebase_search_storegroup import SearchKnowledgeBaseRepository
+from .knowledgebase_search_storegroup import SearchKnowledgeBase, SearchKnowledgeBaseRepository
 from .retrieval_trace import LogTracer, RetrieveTracer
 from .retriever import IndexWithScore, RetrieverType
 from .retriever_config import DEFAULT_RETRIEVAL_TOP_K, RetrievalConfig
@@ -50,6 +51,19 @@ class HybridSearchService:
         for channel, weight in self._extra_rrf_weights.items():
             if channel in (RetrieverType.VECTOR, RetrieverType.KEYWORDS) or not math.isfinite(weight) or weight <= 0:
                 raise ValueError(f"invalid extra RRF channel or weight: {channel}")
+
+    async def get_knowledge_bases_by_ids(self, kb_ids: Sequence[str]) -> Sequence[SearchKnowledgeBase]:
+        return await self._repo.get_knowledge_bases_by_ids(kb_ids)
+
+    async def read_chunk_image(self, row: SearchResult) -> bytes:
+        """读取检索结果关联分块的首张图片字节（对应 WeKnora KnowledgeBaseService.ReadChunkImage）。"""
+        return await self._load_image(row)
+
+    async def get_query_embedding(self, kb_id: str, query_text: str) -> Sequence[float]:
+        return await self._recall.get_query_embedding(kb_id, query_text)
+
+    async def get_query_image_embedding(self, kb_id: str, image: bytes) -> Sequence[float]:
+        return await self._recall.get_query_image_embedding(kb_id, image)
 
     async def search(self, params: SearchParams) -> list[SearchResult]:
         """通过现有 DocumentSearch 接口选定主库，并根据请求选择重排路径。"""
@@ -155,19 +169,19 @@ class HybridSearchService:
             diag.outcome = RerankOutcome.MODEL_UNAVAILABLE
             diag.error = str(error)
             return retrieval_order
-        ids = list(dict.fromkeys(row.knowledge_base_id for row in candidates if row.knowledge_base_id))
-        suppressed = set()
+        ids = search_result_knowledge_base_ids(candidates)
+        suppressed: set[str] = set()
         if ids:
             try:
                 kbs = await self._repo.get_knowledge_bases_by_ids(ids)
             except Exception:
                 logger.warning("failed to read question generation config for rerank", exc_info=True)
             else:
-                suppressed = {kb.id for kb in kbs if kb.knowledge_base_type != "faq" and not kb.question_generation_enabled}
+                suppressed = question_generation_off_ids(kbs)
         result = await rerank(
             model, params.query_text, candidates,
             RerankRunOptions(threshold=diag.threshold, top_k=top_k, fallback_min_score=DEFAULT_FALLBACK_MIN_SCORE,
-                             load_image=self._load_image,
+                             load_image=self.read_chunk_image,
                              image_keep_score=image_keep_score_for(params.vector_threshold)),
             suppressed_questions=suppressed, diagnostics=diag, tracer=self._tracer,
         )

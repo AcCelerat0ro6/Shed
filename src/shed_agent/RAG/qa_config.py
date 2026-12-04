@@ -94,15 +94,17 @@ def apply_agent_overrides(request: PipelineRequest, agent: AgentConfig, config: 
     )
     search = request.search
     rerank = search.rerank or PipelineRerankOptions()
+    rerank_top_k = max(0, int(positive(agent.rerank_top_k, 5, request.effective_rerank_top_k)))
     search = replace(
         search, match_count=int(positive(agent.embedding_top_k, 10, search.match_count)),
         keyword_threshold=positive(agent.keyword_threshold, 0.3, search.keyword_threshold),
         vector_threshold=positive(agent.vector_threshold, 0.5, search.vector_threshold),
-        rerank=replace(rerank, model_id=agent.rerank_model_id or rerank.model_id,
-                       top_k=int(positive(agent.rerank_top_k, 5, rerank.top_k)), threshold=agent.rerank_threshold),
+        rerank=PipelineRerankOptions(enabled=rerank.enabled, model_id=agent.rerank_model_id or rerank.model_id,
+                                     top_k=rerank_top_k, threshold=agent.rerank_threshold),
     )
     return replace(
-        request, search=search, summary_config=summary, citation_enabled=agent.citation_enabled is not False,
+        request, search=search, rerank_top_k=rerank_top_k, summary_config=summary,
+        citation_enabled=agent.citation_enabled is not False,
         max_rounds=int(positive(agent.history_turns, 5, request.max_rounds)) if agent.multi_turn_enabled or smart else 0,
         enable_rewrite=agent.enable_rewrite, enable_query_expansion=agent.enable_query_expansion,
         rewrite_prompt_system=agent.rewrite_prompt_system or request.rewrite_prompt_system,
