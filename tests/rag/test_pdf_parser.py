@@ -28,7 +28,14 @@ from shed_agent.RAG.ingest.image_filters import EmbeddedCandidate, select_embedd
 from shed_agent.RAG.ingest.inline_images import has_unresolved_inline_image  # noqa: E402
 from shed_agent.RAG.ingest.models import SourceBlock  # noqa: E402
 from shed_agent.RAG.ingest.source_remap import _normalized_markdown, remap_blocks_by_lines  # noqa: E402
-from shed_agent.RAG.ingest.text_cleaner import _section_match, _visual_level, sanitize_block_text  # noqa: E402
+from shed_agent.RAG.ingest.text_cleaner import (  # noqa: E402
+    TextBlock,
+    TextLine,
+    _section_match,
+    _visual_level,
+    figure_region,
+    sanitize_block_text,
+)
 from shed_agent.RAG.knowledge_image_reader import _read_local  # noqa: E402
 from shed_agent.RAG.postgres_search_result_repository import _read_locator  # noqa: E402
 from shed_agent.RAG.search import SourceLocator  # noqa: E402
@@ -284,7 +291,80 @@ def test_figure_caption_fallback_and_embedded_overlap(tmp_path):
     _assert_coordinates(result)
 
 
-@pytest.mark.parametrize("reference", ["Figure 1 compares convergence across model depths.", "Figure 1, our method is compared with the baseline."])
+@pytest.mark.parametrize("axis_label", ["Epoch", "Time (s)", "(a) CIFAR-10", "Decoder"])
+def test_tight_chart_label_and_caption_share_text_block(tmp_path, axis_label):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        body = "We evaluate model accuracy across epochs on CIFAR-10."
+        caption = "Figure 1. Convergence curve."
+        page.insert_text((45, 62), body)
+        page.draw_rect((72, 108, 355, 284))
+        page.insert_text((55, 122), "100")
+        page.insert_text((57, 260), "0")
+        page.insert_text((82, 295), f"{axis_label}\n{caption}")
+        assert any(axis_label + "\n" + caption in block[4] for block in page.get_text("blocks"))
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert len(result.images) == 1
+    assert _slices(result)[0] == body and _slices(result)[-1] == caption
+    assert len(result.source_blocks) == 3
+    _assert_coordinates(result)
+
+
+@pytest.mark.parametrize("layout", ["clustered", "unclustered", "separate_ticks"])
+@pytest.mark.parametrize("subplot", [False, True])
+def test_chart_footer_with_ticks_and_axis_title_shares_caption_block(tmp_path, monkeypatch, layout, subplot):
+    if layout == "unclustered":
+        monkeypatch.setattr(pdf_backend, "drawing_clusters", lambda page: ())
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        body = "We evaluate model accuracy across epochs on CIFAR-10."
+        caption = "Figure 1. Convergence curve."
+        ticks = "0    20    40    60    80    100"
+        page.insert_text((45, 62), body)
+        page.draw_rect((75, 105, 390, 275))
+        page.insert_text((55, 122), "100", fontsize=10)
+        page.insert_text((57, 260), "0", fontsize=10)
+        page.insert_text((80, 283 if layout == "separate_ticks" else 288), ticks, fontsize=10)
+        page.insert_text((80, 303), "Epoch", fontsize=10)
+        if subplot:
+            page.insert_text((80, 317), "(a) CIFAR-10", fontsize=10)
+        page.insert_text((80, 331 if subplot else 317), caption, fontsize=10)
+        last_label = "(a) CIFAR-10" if subplot else "Epoch"
+        label_bottom = page.search_for(last_label)[0].y1
+        footer = next(block[4] for block in page.get_text("blocks") if caption in block[4])
+        assert "Epoch" in footer and last_label in footer
+        assert (ticks in footer) == (layout != "separate_ticks")
+        result = parse_pdf(
+            doc.tobytes(), PDFParseOptions(render_vector_figures=True, detect_headings=False), storage_root=tmp_path,
+        )
+    assert len(result.images) == 1
+    image = result.images[0]
+    assert _slices(result) == [body, f"![p1_fig1.jpg]({image.serving_url})", caption]
+    assert image.source_locators[0].bbox[3] >= label_bottom / 700 - 0.00005
+    _assert_coordinates(result)
+
+
+def test_chart_footer_scan_stops_at_body_prose_in_same_block(tmp_path):
+    paragraph = (
+        "0 20 40 60\n"
+        "We use these observations because the baseline evaluation is incomplete\n"
+        "as explained in\n"
+        "Figure 1. The supplementary material provides the remaining results."
+    )
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=700)
+        page.insert_text((45, 110), paragraph, fontsize=10)
+        assert any(paragraph in block[4] for block in page.get_text("blocks"))
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert _slices(result) == [paragraph]
+    assert not result.images
+
+
+@pytest.mark.parametrize("reference", [
+    "Figure 1 compares convergence across model depths.", "Figure 1, our method is compared with the baseline.",
+    "Figure 1 (a) compares convergence across model depths.", "Fig. 2 (left) shows the convergence results.",
+    "Figure 1. In contrast, Table 2 summarizes the speedup.",
+])
 def test_figure_reference_preserves_the_paragraph_and_does_not_render(tmp_path, reference):
     paragraph = f"Our experiments use the same learning rate for all models.\n{reference}"
     with pymupdf.open() as doc:
@@ -636,7 +716,7 @@ def test_title_and_visual_headings_keep_ordinary_sections_and_body_mentions(tmp_
         assert text in result.markdown
     assert "# Proof:" not in result.markdown and "# LLM" not in result.markdown
     assert not _section_match("IVIntroduction") and not _section_match("Appendix A lists the proofs")
-    assert [_visual_level("Large heading", height, 10) for height in (20, 16, 13.5, 13.49)] == [1, 2, 3, 0]
+    assert [_visual_level("Large heading", height, 10) for height in (20, 16, 11.5, 11.49)] == [2, 2, 2, 0]
     assert not _visual_level("Proof:", 30, 10) and not _visual_level("Proof explanation:", 30, 10)
     _assert_coordinates(result)
 
@@ -861,6 +941,52 @@ def test_inline_guard_respects_fence_indent_tex_punctuation_and_svg_case():
         assert has_unresolved_inline_image("data:image/svg+xml;base64," + base64.b64encode(payload).decode())
 
 
+def test_inline_guard_tracks_html_and_fences_in_document_order():
+    uri = "data:image/png;base64," + base64.b64encode(_raster((135, 90, 140))).decode()
+    for text in (
+        f"In ``Section\n1'', ![real]({uri}) and ``Section\n2''.",
+        f"Tokens ``[CLS]?'' with ![real]({uri}) and ``[SEP]+5%''.",
+        f"<pre>\n```\n</pre>\n\n![real]({uri})",
+        f"<code>foo</code>\n    {uri}",
+        f"```html\n<pre>\n```\n\n![real]({uri})\n\n</pre>",
+    ):
+        assert has_unresolved_inline_image(text)
+    assert not has_unresolved_inline_image(f"In `Fig.\n1' notation, pass `{uri}` as an example.")
+    assert not has_unresolved_inline_image(f"In `[CLS]' notation, pass `{uri}` as an example.")
+    assert not has_unresolved_inline_image(f"<pre>\n```\n{uri}\n</pre>")
+
+
+@pytest.mark.parametrize("markup", [
+    "Mention `<code>` inline.\n\n{image}\n\nLater <code>example</code>.",
+    "Mention `<pre>` inline.\n\n{image}\n\n```html\n</pre>\n```",
+    "    <pre>\n\n{image}\n\n    </pre>",
+    "<code>example\n\n{image}\n\n</code>",
+    "Mention `<code>`, then {image} and <code>example</code>.",
+    r"An escaped \<code> tag occurs before {image} and </code>.",
+])
+def test_literal_code_tags_cannot_consume_visible_images(markup):
+    uri = "data:image/png;base64," + base64.b64encode(_raster((10, 70, 160))).decode()
+    assert has_unresolved_inline_image(markup.format(image=f"![real]({uri})"))
+
+
+def test_inline_code_uses_the_first_delimiter_in_a_paragraph():
+    uri = "data:image/png;base64," + base64.b64encode(_raster((10, 70, 160))).decode()
+    assert not has_unresolved_inline_image(f"An example <code>` {uri}\n</code> and then `plain`.")
+    assert not has_unresolved_inline_image(f"Another example `<code> {uri}</code>` ends here.")
+
+
+def test_short_label_crop_excludes_short_prose_across_blank_gap(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        page.insert_text((50, 160), "We evaluate two variants")
+        page.insert_text((60, 325), "0 1 2 3")
+        page.insert_text((60, 350), "Figure 1. Results from the training run.")
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert len(result.images) == 1
+    assert result.images[0].source_locators[0].bbox[1] > 165 / 700
+    assert _slices(result)[0] == "We evaluate two variants"
+
+
 @pytest.mark.parametrize("marker", ["arxiv", "page"])
 def test_removing_page_markers_exposes_repeated_footer(tmp_path, marker):
     with pymupdf.open() as doc:
@@ -900,6 +1026,259 @@ def test_source_remap_keeps_visible_text_after_links_with_parentheses(url):
     original = SourceBlock(start=0, end=len(before), locator=SourceLocator(type="pdf", page=1))
     [matched] = remap_blocks_by_lines([original], before, after)
     assert after[matched.start:matched.end] == after
+
+
+@pytest.mark.parametrize("placement", ["direct", "form", "cropped_form", "overlaid_form"])
+def test_image_aliases_resolve_distinct_soft_masks_and_deduplicate_shared_xref(tmp_path, placement):
+    with pymupdf.open() as artwork, pymupdf.open() as doc:
+        page = artwork.new_page(width=600, height=760)
+        base = _raster((120, 30, 190))
+        for i, x in enumerate((40, 220, 400)):
+            with Image.new("L", (150, 120), 0) as mask, io.BytesIO() as buffer:
+                ImageDraw.Draw(mask).rectangle((i * 50, 0, i * 50 + 45, 119), fill=255)
+                mask.save(buffer, format="PNG")
+                left = 40 if placement == "overlaid_form" else x
+                xref = page.insert_image((left, 80, left + 150, 200), stream=base, mask=buffer.getvalue())
+                if i == 0:
+                    first = xref
+        page.insert_image((40, 320, 190, 440), xref=first)
+        if placement != "direct":
+            page = doc.new_page(width=600, height=760)
+            if placement == "cropped_form":
+                page.insert_text((40, 725), "This line is outside the cropped page.")
+            page.show_pdf_page(page.rect, artwork, 0)
+        if placement == "cropped_form":
+            page.set_cropbox((15, 15, 580, 670))
+        page.insert_text((40, 50), "Three illustrations share pixels and use individually shaped masks.")
+        page.set_rotation(90)
+        infos = pdf_backend.image_info(page, xrefs=True)
+        assert len({item["xref"] for item in infos}) == 3
+        assert all(item["xref"] for item in infos)
+        assert infos[0]["xref"] == infos[-1]["xref"]
+        result = parse_pdf(page.parent.tobytes(), PDFParseOptions(extract_embedded_images=True), storage_root=tmp_path)
+    assert len(result.images) == 3
+    assert len({image.sha256 for image in result.images}) == 3
+    _assert_coordinates(result)
+
+
+def test_render_inline_image_accepts_minor_placement_rounding():
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        page.insert_image((45, 50, 195, 170), stream=_raster((30, 80, 120)))
+        jpeg = pdf_backend.embedded_jpeg(doc, page, 0, (45.1, 49.9, 195.2, 170), PDFParseOptions())
+    with Image.open(io.BytesIO(jpeg)) as result:
+        assert result.format == "JPEG" and result.size == (150, 120)
+
+
+def test_full_width_vector_with_short_left_caption_on_two_column_page(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        for i, x in enumerate((45, 222, 399)):
+            page.draw_rect((x, 57, x + 146, 175))
+            page.insert_text((x + 30, 194), f"({chr(97 + i)}) ImageNet")
+        page.insert_text((45, 234), "Figure 1. Ablation results.")
+        page.insert_text((45, 350), "Body text in the left column.")
+        page.insert_text((336, 324), "Body text in the right column.")
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert len(result.images) == 1
+    assert result.images[0].source_locators[0].bbox[2] >= 545 / 600
+    assert _slices(result)[1:] == ["Figure 1. Ablation results.", "Body text in the left column.", "Body text in the right column."]
+    _assert_coordinates(result)
+
+
+@pytest.mark.parametrize("layout", ["aligned", "staggered", "late_caption"])
+def test_disjoint_charts_keep_their_own_columns(tmp_path, layout):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        for i, x in enumerate((45, 337), 1):
+            if layout == "staggered" and i == 2:
+                page.draw_rect((x, 65, x + 210, 120))
+                page.draw_rect((x, 145, x + 210, 235))
+            else:
+                page.draw_rect((x, 60, x + 210, 220 if layout == "aligned" else 194))
+            y = 256 + 9 * i if layout == "aligned" else (218 if i == 1 else 260)
+            page.insert_text((x, y), f"Figure {i}. Experiment.")
+            page.insert_text((x, 405 + 25 * i), "Independent results in this column.")
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    left, right = [image.source_locators[0].bbox for image in result.images]
+    assert left[2] <= 0.5 <= right[0]
+
+
+@pytest.mark.parametrize("chart", ["legend", "versioned_legend", "nodes", "expert_nodes", "step_nodes", "outside_legend"])
+def test_chart_labels_do_not_count_as_tables_or_second_body_column(tmp_path, chart):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=800)
+        body = "We compare the configurations."
+        page.insert_text((45, 99), body)
+        if chart in ("legend", "versioned_legend"):
+            page.draw_rect((45, 105, 370, 304))
+            model_a, model_b = ("Llama 2", "Llama 3") if chart == "versioned_legend" else ("ResNet-50", "ViT-B/16")
+            for x, y, label in [(55, 114, "100"), (290, 150, model_a), (290, 177, model_b),
+                                (55, 238, "50"), (55, 278, "0"), (145, 300, "Epoch")]:
+                page.insert_text((x, y), label)
+        elif chart in ("nodes", "expert_nodes", "step_nodes"):
+            node_name = {"nodes": "Panel", "expert_nodes": "Expert", "step_nodes": "Step"}[chart]
+            for i, (x, y) in enumerate(((65, 145), (170, 210), (280, 275)), 1):
+                page.draw_rect((x - 7, y - 20, x + 80, y + 7))
+                page.insert_text((x, y), f"{node_name} {i}")
+        else:
+            page.draw_rect((55, 115, 305, 300))
+            page.insert_text((325, 161), "Baseline Model\nLinear Probe\nFull Fine-Tune\nProposed Method")
+            legend_right = page.search_for("Proposed Method")[0].x1
+        caption = "Figure 1. Model results."
+        page.insert_text((45, 341), caption)
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert len(result.images) == 1
+    assert [part for part in _slices(result) if not part.startswith("![")] == [body, caption]
+    figure_right = result.images[0].source_locators[0].bbox[2]
+    assert figure_right > 0.5
+    if chart == "outside_legend":
+        assert figure_right >= legend_right / 500
+    _assert_coordinates(result)
+
+
+def test_vector_window_uses_body_line_in_a_mixed_block_and_tolerates_small_overlap():
+    body = TextLine("This paragraph describes the model and the experimental design.", (50, 70, 350, 103), (11,), False)
+    tick = TextLine("100", (50, 106, 71, 119), (11,), False)
+    caption = TextLine("Figure 1. Model results.", (50, 285, 205, 300), (11,), False)
+    blocks = [TextBlock(1, [body, tick], (50, 70, 350, 119)), TextBlock(2, [caption], caption.bbox)]
+    region = figure_region(caption, blocks, (0, 0, 500, 700), False, [(49, 101, 350, 287)], PDFParseOptions())
+    assert region.vector_box == (49, 103, 350, 285)
+
+
+def test_geometry_still_protects_aligned_label_and_value_columns(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        page.draw_rect((50, 100, 270, 260))
+        labels = ("Latency", "Bandwidth", "Throughput")
+        values = ("72", "86", "94")
+        for i, (label, value) in enumerate(zip(labels, values, strict=True)):
+            page.insert_text((65, 130 + i * 35), label)
+            page.insert_text((219, 130 + i * 35), value)
+        page.insert_text((60, 290), "Figure 1. Benchmark summary.")
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert all(text in result.markdown for text in (*labels, *values))
+
+
+def test_sparse_equation_number_keeps_single_column_order(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        entries = ["We report the following identity.", "x = y + 2", "(1)", "These values are evaluated again."]
+        for x, y, content in zip((45, 115, 415, 45), (60, 100, 110, 150), entries, strict=True):
+            page.insert_text((x, y), content)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert result.markdown.split() == " ".join(entries).split()
+
+
+def test_top_table_title_follows_both_columns_before_full_width_bitmap(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((45, 110), "Upper left column results.")
+        page.insert_text((345, 139), "Upper right column results.")
+        page.insert_text((50, 494), "Table 1: Main results.")
+        page.insert_image((50, 515, 550, 676), stream=_raster((150, 50, 100)), keep_proportion=False)
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(extract_embedded_images=True), storage_root=tmp_path)
+    assert _slices(result)[:3] == ["Upper left column results.", "Upper right column results.", "Table 1: Main results."]
+    assert result.images[0].serving_url in _slices(result)[3]
+
+
+def test_dual_column_running_edges_use_visual_order(tmp_path):
+    with pymupdf.open() as doc:
+        for i in range(1, 6):
+            page = doc.new_page(width=600, height=800)
+            page.insert_text((412, 30), "Conference running header")
+            page.insert_text((42, 88), f"Unique left column on sheet {i}.")
+            page.insert_text((335, 117), f"Unique right column on sheet {i}.")
+            page.insert_text((45, 740), f"Page {i} of 5")
+            page.insert_text((45, 763), "Confidential Running Footer")
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert _slices(result) == [f"Unique {side} column on sheet {i}." for i in range(1, 6) for side in ("left", "right")]
+    _assert_coordinates(result)
+
+
+def test_cjk_paragraph_edges_and_short_numbered_headings(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=740)
+        page.insert_text((45, 60), "1. 问题定义", fontname="china-s", fontsize=13)
+        prose = "为了验证模型对不同输入的泛化能力我们记录每次实验的结果"
+        page.insert_text((45, 120), prose + "\n结果收敛迅速。", fontname="china-s")
+        page.draw_rect((55, 152, 420, 260))
+        page.insert_text((70, 290), "Figure 1. Experimental results.")
+        page.insert_text((45, 370), "4.3 基线", fontname="china-s", fontsize=13)
+        page.insert_text((45, 425), "后续实验覆盖不同规模的训练数据集。", fontname="china-s")
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert "## 1. 问题定义" in result.markdown and "### 4.3 基线" in result.markdown
+    assert prose in result.markdown and "结果收敛迅速" in result.markdown
+    assert len(result.images) == 1 and result.images[0].source_locators[0].bbox[1] >= 140 / 740
+
+
+def test_short_cjk_document_title_becomes_h1(tmp_path):
+    title = "多模态知识检索"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        page.insert_text((115, 70), title, fontsize=22, fontname="china-s")
+        page.insert_text((50, 145), "本文比较三种检索模型在不同数据集上的验证结果。", fontname="china-s")
+        page.insert_text((50, 193), "所有模型都使用同一个训练集和相同的评价指标。", fontname="china-s")
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert result.metadata["title"] == title
+    assert _slices(result)[0] == f"# {title}"
+
+
+@pytest.mark.parametrize("heading", ["A. Proofs of Main Theorems", "A Proofs", "A.1 Hyperparameters"])
+def test_implicit_latex_appendix_reopens_references_when_enabled(tmp_path, heading):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=730)
+        for y, content, size in ((54, "First comes the body of this research paper.", 10),
+                                 (95, "Acknowledgments", 12), (138, "We thank the study participants.", 10),
+                                 (185, "Table 1: Summary of results", 20), (225, "Parameters = baseline + update", 20),
+                                 (300, "References", 10), (349, "An example of a bibliographic item.", 10),
+                                 (430, heading, 12), (487, "These are the details from the appendix.", 10)):
+            page.insert_text((45, y), content, fontsize=size)
+        data = doc.tobytes()
+    default = parse_pdf(data, storage_root=tmp_path)
+    prepared = parse_pdf(data, PDFParseOptions(exclude_appendix=False), storage_root=tmp_path)
+    assert "appendix." not in default.markdown and "bibliographic item" not in prepared.markdown
+    assert ("### " if heading.startswith("A.1") else "## ") + heading in prepared.markdown
+    assert "These are the details from the appendix." in prepared.markdown
+    assert "## Acknowledgments" in prepared.markdown
+    assert "\n\nTable 1:" in prepared.markdown and "\n\nParameters =" in prepared.markdown
+
+
+@pytest.mark.parametrize("exclude_references", [False, True])
+def test_bibliography_titles_do_not_start_lettered_appendix(tmp_path, exclude_references):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=730)
+        page.insert_text((45, 58), "This is an introduction to the experiments.", fontsize=10)
+        page.insert_text((45, 105), "References", fontsize=12)
+        page.insert_text((45, 145), "K. He, X. Zhang, S. Ren, and J. Sun", fontsize=10)
+        page.insert_text((45, 184), "A Survey of Large Language Models", fontsize=10)
+        page.insert_text((45, 225), "[3] Another bibliography entry.", fontsize=10)
+        page.insert_text((45, 267), "B. An Illustrated Framework", fontsize=12)
+        page.insert_text((45, 300), "[4] Last bibliography entry.", fontsize=10)
+        page.insert_text((45, 400), "A. Proofs", fontsize=14)
+        page.insert_text((45, 450), "The proof appears in the appendix.", fontsize=10)
+        data = doc.tobytes()
+    result = parse_pdf(data, PDFParseOptions(exclude_references=exclude_references, exclude_appendix=False), storage_root=tmp_path)
+    assert "## A. Proofs" in result.markdown
+    assert all(f"## {title}" not in result.markdown for title in ("A Survey", "K. He", "B. An Illustrated Framework"))
+    assert ("Last bibliography entry." in result.markdown) is not exclude_references
+    assert "The proof appears in the appendix." in result.markdown
+    excluded = parse_pdf(data, PDFParseOptions(exclude_references=False, exclude_appendix=True), storage_root=tmp_path)
+    assert "Last bibliography entry." in excluded.markdown
+    assert "The proof appears in the appendix." not in excluded.markdown
+
+
+def test_default_process_pool_prepares_pdf(tmp_path):
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((45, 65), "Prepare this document using the shared pool.")
+        data = doc.tobytes()
+    assert asyncio.run(parse_pdf_async(data, storage_root=tmp_path)) == parse_pdf(data, storage_root=tmp_path)
+
+
+def test_normalized_entity_positions_and_numeric_context():
+    assert _normalized_markdown("&unknown; &notit;")[0] == "unknownnotit"
+    assert _normalized_markdown("&unknown;")[1:] == (list(range(1, 8)), list(range(2, 9)))
+    assert _normalized_markdown("1&period;5 and &#45;12&#37;")[0] == "1.5and-12%"
 
 
 def test_near_white_text_uses_one_background_and_shared_default_storage(tmp_path, monkeypatch):

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import defaultdict
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 from hashlib import sha256
+from multiprocessing import get_context
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, TypeVar
 
 from ..search import SourceLocator
@@ -25,9 +28,12 @@ from .text_cleaner import (
     classify_column,
     clean_pages,
     format_sections,
-    is_body_paragraph_line,
+    has_figure_line_spacing,
     is_chart_debris_line,
+    is_column_prose,
     is_figure_interior_line,
+    is_in_figure_label_area,
+    is_table_caption,
     merge_orphan_punctuation_lines,
     sanitize_block_text,
     union_bbox,
@@ -39,6 +45,16 @@ if TYPE_CHECKING:
     from .image_filters import PositionedImage
 
 _LayoutItem = TypeVar("_LayoutItem", bound="TextBlock | PositionedImage")
+_pool_lock = Lock()
+_default_pool: ProcessPoolExecutor | None = None
+
+
+def _default_pdf_executor() -> ProcessPoolExecutor:
+    global _default_pool
+    with _pool_lock:
+        if _default_pool is None:
+            _default_pool = ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 1), mp_context=get_context("spawn"))
+        return _default_pool
 
 
 @dataclass(slots=True)
@@ -52,6 +68,7 @@ class _ParsedPage:
     bitmap_bounds: tuple[BBox, ...] = ()
     drawing_clusters: tuple[BBox, ...] = ()
     layout_lines: tuple[TextLine, ...] = ()
+    figure_labels: dict[int, list[TextLine]] = field(default_factory=dict)
     images: list[PositionedImage] = field(default_factory=list)
     sections: PageSections = PageSections()
     two_columns: bool = False
@@ -80,12 +97,20 @@ def _order_in_bands(
     if not two_columns:
         return sorted(items, key=reading_key)
 
+    full_images = [
+        item.bbox for item in items if not isinstance(item, TextBlock) and classify_column(item.bbox, bounds, options) == "full"
+    ]
     positioned = []
     for item in items:
         column = classify_column(item.bbox, bounds, options)
-        # Side images belong to the band where they start, even if they extend
-        # to its bottom. Full-width images form a boundary like a spanning block.
-        top = reading_key(item)[0] if column == "full" else round(item.bbox[1], 1)
+        if isinstance(item, TextBlock) and any(
+            item.bbox[0] >= image[0] - 4 and item.bbox[2] <= image[2] + 4
+            and 0 <= image[1] - item.bbox[3] <= 2.5 * item.lines[-1].visual_height
+            for image in full_images
+        ) and (is_table_caption(item.lines[0].text) or FIGURE_CAPTION.match(item.lines[0].text)):
+            column = "full"
+        # Spanning images and their titles divide bands at their top.
+        top = round(item.bbox[1], 1)
         positioned.append(((top, isinstance(item, TextBlock), item.bbox[0]), column, item))
     bands = []
     current: list[tuple[str, _LayoutItem]] = []
@@ -113,24 +138,31 @@ def _prose_columns(
     block: TextBlock, bounds: BBox, clusters: tuple[BBox, ...], options: PDFParseOptions,
 ) -> set[str]:
     # A PyMuPDF block can contain both columns when their baselines nearly align.
-    prose: dict[str, list[str]] = defaultdict(list)
+    columns = set()
     for line in block.lines:
         if FIGURE_CAPTION.match(line.text):
             break
-        if not _chart_label(line, clusters):
-            prose[classify_column(line.bbox, bounds, options)].append(line.text)
-    return {
-        column for column, lines in prose.items()
-        if is_body_paragraph_line(" ".join(lines)) or any(
-            len(text) >= 15 and (
-                text.endswith(("。", "！", "？")) or (len(text.split()) >= 3 and text.endswith((".", "!", "?")))
-            )
-            for text in lines
-        )
-    }
+        if is_column_prose(line.text) and not _chart_label(line, clusters):
+            columns.add(classify_column(line.bbox, bounds, options))
+    return columns
 
 
-def _split_at_captions(blocks: list[TextBlock]) -> list[TextBlock]:
+def _follows_chart_labels(lines: list[TextLine], caption: TextLine, clusters: tuple[BBox, ...]) -> bool:
+    for line in reversed(lines):
+        if _chart_label(line, clusters):
+            return True
+        if not is_figure_interior_line(line.text):
+            break
+    # A short label can occur below the drawing and above a tight caption
+    # even if the chart's explicit tick marks were extracted into another block.
+    return is_figure_interior_line(lines[-1].text) and any(
+        box[0] < caption.bbox[2] and box[2] > caption.bbox[0] and box[3] <= caption.bbox[1] + 4
+        and is_in_figure_label_area(lines[-1], box)
+        for box in clusters
+    )
+
+
+def _split_at_captions(blocks: list[TextBlock], clusters: tuple[BBox, ...]) -> list[TextBlock]:
     """Ensure an image can be inserted immediately before its caption line."""
     next_index = max((block.index for block in blocks), default=0) + 1
     segments = []
@@ -138,6 +170,11 @@ def _split_at_captions(blocks: list[TextBlock]) -> list[TextBlock]:
         start = 0
         for i, line in enumerate(block.lines[1:], 1):
             if FIGURE_CAPTION.match(line.text):
+                previous = block.lines[i - 1]
+                if (has_figure_line_spacing(previous, line)
+                        and not previous.text.endswith(tuple(".。!?！？"))
+                        and not _follows_chart_labels(block.lines[start:i], line, clusters)):
+                    continue
                 lines = block.lines[start:i]
                 segments.append(TextBlock(block.index if start == 0 else next_index, lines, union_bbox([line.bbox for line in lines])))
                 next_index += start > 0
@@ -173,16 +210,15 @@ def _parse_page(page: Page, options: PDFParseOptions) -> _ParsedPage:
         if has_caption:
             parsed.drawing_clusters = pdf_backend.drawing_clusters(page)
         # Captions and chart labels can occupy opposite halves of a single-column page.
-        if has_caption:
-            columns = {
-                column for block in blocks
-                for column in _prose_columns(block, parsed.bounds, parsed.drawing_clusters, options)
-            }
-        else:
-            columns = {classify_column(block.bbox, parsed.bounds, options) for block in blocks}
+        columns = {
+            column for block in blocks
+            for column in _prose_columns(block, parsed.bounds, parsed.drawing_clusters, options)
+        }
         parsed.two_columns = {"left", "right"} <= columns
         ordered = _order_in_bands(blocks, parsed.bounds, options, two_columns=parsed.two_columns)
-        parsed.blocks = _split_at_captions(merge_orphan_punctuation_lines(ordered, parsed.bounds, options))
+        parsed.blocks = _split_at_captions(
+            merge_orphan_punctuation_lines(ordered, parsed.bounds, options), parsed.drawing_clusters,
+        )
         if options.render_vector_figures:
             # Keep pre-cleaning glyph geometry for crop fallback, never for emitted text.
             parsed.layout_lines = tuple(line for block in parsed.blocks for line in block.lines)
@@ -320,7 +356,8 @@ def parse_pdf(
             if options.render_vector_figures:
                 page.images.extend(extract_vector_figures(
                     doc[page.number - 1], page.retained_blocks, page.layout_lines, page.images, options,
-                    clusters=page.drawing_clusters, two_columns=page.two_columns, in_scope=scopes[page.number],
+                    clusters=page.drawing_clusters, labels=page.figure_labels,
+                    two_columns=page.two_columns, in_scope=scopes[page.number],
                 ))
 
         # Pass 3: assemble normalized Markdown and its source ranges together.
@@ -361,13 +398,13 @@ def parse_pdf(
 
 
 async def parse_pdf_async(
-    source: PDFInput, options: PDFParseOptions | None = None, *, executor: ProcessPoolExecutor,
+    source: PDFInput, options: PDFParseOptions | None = None, *, executor: ProcessPoolExecutor | None = None,
     file_hash: str | None = None, storage_root: str | Path | None = None,
 ) -> PreparedPDFDocument:
-    """Use the application's bounded process pool to isolate MuPDF calls."""
-    if not isinstance(executor, ProcessPoolExecutor):
+    """Isolate MuPDF in a shared bounded process pool or a caller-owned pool."""
+    if executor is not None and not isinstance(executor, ProcessPoolExecutor):
         raise TypeError("PDF parsing requires a ProcessPoolExecutor")
     if not isinstance(source, (str, Path, bytes)):
         source = await asyncio.to_thread(read_pdf_input, source)
     parse = partial(parse_pdf, source, options, file_hash=file_hash, storage_root=storage_root)
-    return await asyncio.get_running_loop().run_in_executor(executor, parse)
+    return await asyncio.get_running_loop().run_in_executor(executor if executor is not None else _default_pdf_executor(), parse)

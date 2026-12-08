@@ -38,6 +38,7 @@ class EmbeddedCandidate:
     height: int
     area_ratio: float
     digest: str
+    placement_number: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,9 +119,12 @@ def extract_embedded_images(
                 except Exception:
                     logger.debug("cannot decode PDF image xref %s on page %s", xref, number, exc_info=True)
                     hashes[xref] = None
-            digest = hashes[xref] if xref else _embedded_content_hash(doc, 0, info["digest"])
+            digest = hashes[xref] if xref else _embedded_content_hash(doc, 0, info.get("appearance_digest", info["digest"]))
             if digest is not None:
-                candidates.append(EmbeddedCandidate(number, xref, bbox, info["width"], info["height"], area_ratio, digest))
+                candidates.append(EmbeddedCandidate(
+                    number, xref, bbox, info["width"], info["height"], area_ratio, digest,
+                    info.get("placement_number") if not xref else None,
+                ))
 
     # Stage 2: reopen and export only selected images, then sort by page position.
     result: dict[int, list[PositionedImage]] = defaultdict(list)
@@ -131,7 +135,8 @@ def extract_embedded_images(
         number = candidate.page
         page = doc[number - 1]
         try:
-            data = pdf_backend.embedded_jpeg(doc, page, candidate.xref, candidate.bbox, options)
+            placement = {"placement_number": candidate.placement_number} if candidate.placement_number is not None else {}
+            data = pdf_backend.embedded_jpeg(doc, page, candidate.xref, candidate.bbox, options, **placement)
         except Exception:
             logger.debug("cannot export PDF image xref %s on page %s", candidate.xref, number, exc_info=True)
             continue
@@ -177,14 +182,14 @@ def _bbox_above_caption(
     page_height = bounds[3] - bounds[1]
     x0, cap_top, x1, _ = caption.bbox
     figure_height = page_height * min(max_height_ratio, 0.35)
-    y_top = max(band_top, cap_top - figure_height)
-    has_label = False
+    scan_top = max(band_top, cap_top - figure_height)
+    y_top = None
     below = caption
     for line in reversed(lines):
         line_x0, line_y0, line_x1, line_y1 = line.bbox
         if line_y0 >= cap_top or line_x0 >= right or line_x1 <= left:
             continue
-        if line_y1 < y_top - 4:
+        if line_y1 < scan_top - 4:
             break
         if line_y0 < band_top:
             continue
@@ -194,15 +199,15 @@ def _bbox_above_caption(
             band_top = max(band_top, line_y1)
             break
         if not is_chart_debris_line(line.text) and not has_figure_line_spacing(line, below):
+            band_top = max(band_top, line_y1)
             break
-        has_label = True
         below = line
         x0, x1 = min(x0, line_x0), max(x1, line_x1)
-        y_top = min(y_top, line_y0 - figure_height * 0.15)
+        y_top = line_y0 - figure_height * 0.15
 
-    if not has_label:
+    if y_top is None:
         return None
-    y_top = max(band_top, min(y_top, cap_top - page_height * 0.08))
+    y_top = max(band_top, scan_top, min(y_top, cap_top - page_height * 0.08))
     margin = max(8.0, (x1 - x0) * 0.05)
     return max(left, x0 - margin), y_top, min(right, x1 + margin), cap_top
 
@@ -236,7 +241,8 @@ def _valid_figure_box(box: BBox, cap_top: float, bounds: BBox, options: PDFParse
 
 def extract_vector_figures(
     page: Page, blocks: Sequence[TextBlock], layout_lines: Sequence[TextLine], embedded: Sequence[PositionedImage],
-    options: PDFParseOptions, *, clusters: Sequence[BBox], two_columns: bool, in_scope: Callable[[BBox], bool],
+    options: PDFParseOptions, *, clusters: Sequence[BBox], labels: Mapping[int, list[TextLine]],
+    two_columns: bool, in_scope: Callable[[BBox], bool],
 ) -> list[PositionedImage]:
     captions = sorted(
         ((block.lines[0], block) for block in blocks if FIGURE_CAPTION.match(block.lines[0].text)),
@@ -253,6 +259,17 @@ def extract_vector_figures(
         left, _, right, cap_top = geometry.window
         region = (left, geometry.drawing_floor, right, cap_top)
         box = _valid_figure_box(geometry.vector_box, cap_top, bounds, options) if geometry.vector_box else None
+        clip_bottom = bounds[3]
+        if box is not None and (figure_labels := labels.get(id(caption))):
+            label_boxes = [line.bbox for line in figure_labels if line.bbox[3] >= box[1]]
+            if label_boxes:
+                # Keep the labels stripped from Markdown visible in the figure.
+                expanded = _intersection(union_bbox([box, *label_boxes]), region)
+                valid = _valid_figure_box(expanded, cap_top, bounds, options)
+                if valid is not None:
+                    if valid[3] > box[3]:
+                        clip_bottom = cap_top
+                    box = valid
         if box is None:
             fallback = _bbox_above_caption(lines, caption, bounds, region, options.max_figure_height_ratio)
             if fallback is not None:
@@ -264,7 +281,7 @@ def extract_vector_figures(
             region = geometry.window
         if box is None:
             continue
-        clip = _expand(box, (left, region[1], right, bounds[3]), 0.06)
+        clip = _expand(box, (left, region[1], right, clip_bottom), 0.06)
         if not in_scope(clip):
             continue
         if any(max(_iou(box, item.bbox), _iou(clip, item.bbox)) > 0.6 for item in embedded):

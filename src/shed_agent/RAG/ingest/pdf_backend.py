@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
 from math import isfinite
 from statistics import median
 
@@ -56,6 +56,38 @@ def _resource_bbox(page: pymupdf.Page, item: tuple) -> pymupdf.Rect:
     return bbox
 
 
+def _same_placement(left: BBox | pymupdf.Rect, right: BBox | pymupdf.Rect) -> bool:
+    return all(abs(a - b) < 0.5 for a, b in zip(left, right, strict=True))
+
+
+def _image_blocks(page: pymupdf.Page) -> list[dict]:
+    try:
+        return [block for block in page.get_text("dict", clip=pymupdf.INFINITE_RECT())["blocks"] if block["type"] == 1]
+    except Exception:
+        logger.debug("cannot decode image placements on PDF page %s", page.number + 1, exc_info=True)
+        return []
+
+
+def _match_image_blocks(infos: list[dict], blocks: list[dict]) -> list[dict | None]:
+    # The two MuPDF APIs can number blocks differently when the CropBox
+    # hides objects. Geometrically coincident placements keep paint order.
+    available = dict(enumerate(blocks))
+    positions = defaultdict(deque)
+    for index, block in available.items():
+        positions[tuple(block["bbox"])].append(index)
+    matched = []
+    for info in infos:
+        bbox = tuple(info["bbox"])
+        exact = positions.get(bbox)
+        while exact and exact[0] not in available:
+            exact.popleft()
+        index = exact.popleft() if exact else next(
+            (i for i, block in available.items() if _same_placement(bbox, block["bbox"])), None,
+        )
+        matched.append(available.pop(index) if index is not None else None)
+    return matched
+
+
 def image_info(page: pymupdf.Page, *, xrefs: bool = False) -> list[dict]:
     try:
         infos = page.get_image_info(hashes=xrefs)
@@ -72,43 +104,87 @@ def image_info(page: pymupdf.Page, *, xrefs: bool = False) -> list[dict]:
     except Exception:
         logger.debug("cannot enumerate PDF image resources on page %s", page.number + 1, exc_info=True)
         objects = []
-    by_digest = defaultdict(dict)
+    by_digest = defaultdict(list)
+    digest_by_xref: dict[int, bytes] = {}
     fallback = []
     for item in objects:
         xref = item[0]
         try:
-            pixmap = pymupdf.Pixmap(page.parent, xref)
-            digest = pixmap.digest
-            if infos:
-                by_digest[digest][xref] = item
-            else:
+            if xref not in digest_by_xref:
+                digest_by_xref[xref] = pymupdf.Pixmap(page.parent, xref).digest
+            digest = digest_by_xref[xref]
+            by_digest[digest].append(item)
+            if not infos:
                 bbox = _resource_bbox(page, item)
                 if not (bbox.is_empty or bbox.is_infinite):
                     fallback.append({"xref": xref, "bbox": tuple(bbox), "width": item[2], "height": item[3], "digest": digest})
         except Exception:
             logger.debug("cannot inspect PDF xref %s on page %s", xref, page.number + 1, exc_info=True)
+    blocks: list[dict] | None = None
+    if not infos and any(item[-1] for item in objects):
+        blocks = _image_blocks(page)
+        for block in blocks:
+            try:
+                infos.append({**block, "digest": pymupdf.Pixmap(block["image"]).digest})
+            except Exception:
+                logger.debug("cannot hash PDF image placement on page %s", page.number + 1, exc_info=True)
     if not infos:
         return fallback
 
+    mask_hashes = {}
+    mask_matches: dict[bytes, bytes] = {}
+    placements = None
     resolved = []
-    for info in infos:
-        matches = by_digest.get(info["digest"], {})
+    for index, info in enumerate(infos):
+        matches = by_digest.get(info["digest"], ())
+        xrefs_for_digest = {item[0] for item in matches}
         xref = 0
-        if len(matches) == 1:
-            xref = next(iter(matches))
+        if len(xrefs_for_digest) == 1:
+            xref = next(iter(xrefs_for_digest))
         elif matches:
-            # Identical base pixels may have different soft masks. A placement
-            # resolves the tie; inline extraction also preserves its own mask.
-            placement = pymupdf.Rect(info["bbox"])
-            for candidate, item in matches.items():
+            placed = set()
+            for item in matches:
+                if item[-1]:
+                    # Form resource bbox lookup uses the same base-pixel
+                    # digest and cannot distinguish these candidates.
+                    continue
                 try:
-                    resource = _resource_bbox(page, item)
-                    if max(abs(a - b) for a, b in zip(placement, resource, strict=True)) < 0.5:
-                        xref = candidate
-                        break
+                    if _same_placement(info["bbox"], _resource_bbox(page, item)):
+                        placed.add(item[0])
                 except Exception:
                     continue
-        resolved.append({**info, "xref": xref})
+            if len(placed) == 1 and not any(item[-1] for item in matches):
+                xref = next(iter(placed))
+        result = {**info, "xref": xref}
+        if not xref:
+            if placements is None:
+                placements = _match_image_blocks(infos, blocks if blocks is not None else _image_blocks(page))
+            block = placements[index]
+            if block is not None:
+                result["placement_number"] = block["number"]
+                try:
+                    mask = block.get("mask")
+                    if mask and mask not in mask_matches:
+                        mask_matches[mask] = pymupdf.Pixmap(mask).digest
+                    placement_mask = mask_matches[mask] if mask else None
+                    matching_xrefs = set()
+                    for candidate in xrefs_for_digest:
+                        if candidate not in mask_hashes:
+                            mask_xref = embedded_mask_xref(page.parent, candidate)
+                            try:
+                                mask_hashes[candidate] = pymupdf.Pixmap(page.parent, mask_xref).digest if mask_xref else None
+                            except Exception:
+                                logger.debug("cannot decode mask for PDF xref %s", candidate, exc_info=True)
+                                continue
+                        if mask_hashes[candidate] == placement_mask:
+                            matching_xrefs.add(candidate)
+                    if matching_xrefs:
+                        result["xref"] = min(matching_xrefs)
+                    if placement_mask:
+                        result["appearance_digest"] = info["digest"] + placement_mask
+                except Exception:
+                    logger.debug("cannot match mask for PDF image placement on page %s", page.number + 1, exc_info=True)
+        resolved.append(result)
     return resolved
 
 
@@ -251,6 +327,7 @@ def _with_mask(base: pymupdf.Pixmap, mask: pymupdf.Pixmap) -> pymupdf.Pixmap:
 
 def embedded_jpeg(
     doc: pymupdf.Document, page: pymupdf.Page, xref: int, bbox: BBox, options: PDFParseOptions,
+    *, placement_number: int | None = None,
 ) -> bytes:
     if xref:
         pix = pymupdf.Pixmap(doc, xref)
@@ -259,8 +336,9 @@ def embedded_jpeg(
             pix = _with_mask(pix, pymupdf.Pixmap(doc, mask_xref))
     else:
         block = next((
-            block for block in page.get_text("dict", clip=pymupdf.INFINITE_RECT())["blocks"]
-            if block["type"] == 1 and tuple(image_bbox(page, block["bbox"])) == bbox
+            block for block in _image_blocks(page)
+            if (placement_number is None or placement_number == block["number"])
+            and _same_placement(image_bbox(page, block["bbox"]), bbox)
         ), None)
         if block is None:
             raise ValueError("inline PDF image object unavailable")

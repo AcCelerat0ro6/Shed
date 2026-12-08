@@ -6,11 +6,13 @@ import base64
 import binascii
 import re
 
-_HTML_CODE = re.compile(r"<(pre|code)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+_HTML_CODE_TAG = re.compile(r"<(?P<close>/)?code(?:\s[^<>]*)?>", re.I)
+_PRE_OPEN = re.compile(r"<pre(?:\s[^<>]*)?>", re.I)
+_PRE_CLOSE = re.compile(r"</pre\s*>", re.I)
 _FENCE = re.compile(r" {0,3}(?P<marker>`{3,}|~{3,})(?P<rest>.*)")
 _QUOTE_PREFIX = re.compile(r" {0,3}> ?")
 _INLINE_FENCE = re.compile(r"`+")
-_TEX_QUOTED_TEXT = r"(?=[\w(])[\w.,:/() \t-]+"
+_TEX_QUOTED_TEXT = r"(?=[\w(\[])[\w.,:/()\[\]%+=?! \t\r\n-]{1,80}"
 _TEX_QUOTES = {n: re.compile(_TEX_QUOTED_TEXT + "'" * n + r"(?![\w`'])") for n in (1, 2)}
 _PARAGRAPH_BREAK = re.compile(r"(\n[ \t\r]*\n)")
 _LIST_ITEM = re.compile(r"^(?:[-*+]|[0-9]+[.)])[ \t]")
@@ -31,65 +33,56 @@ def _quote_content(line: str) -> tuple[int, str]:
     return depth, line[start:]
 
 
-def _fenced_spans(text: str) -> list[tuple[int, int]]:
+def _block_code_spans(text: str) -> list[tuple[int, int]]:
     spans = []
-    opened = None
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        quote_depth, content = _quote_content(line.rstrip("\r\n"))
-        if opened and quote_depth < opened[2]:
-            spans.append((opened[0], offset))
-            opened = None
-        fence = _FENCE.fullmatch(content)
-        if fence:
-            marker = fence["marker"]
-            if opened is None:
-                if marker[0] != "`" or "`" not in fence["rest"]:
-                    opened = offset, marker, quote_depth
-            elif quote_depth == opened[2] and marker.startswith(opened[1]) and not fence["rest"].strip():
-                spans.append((opened[0], offset + len(line)))
-                opened = None
-        offset += len(line)
-    if opened:
-        spans.append((opened[0], len(text)))
-    return spans
-
-
-def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
-    parts = []
-    offset = 0
-    for start, end in sorted(spans):
-        if end <= offset:
-            continue
-        start = max(offset, start)
-        parts.extend((text[offset:start], re.sub(r"[^\r\n]", " ", text[start:end])))
-        offset = end
-    parts.append(text[offset:])
-    return "".join(parts)
-
-
-def _indented_spans(text: str) -> list[tuple[int, int]]:
-    spans = []
+    fence = None
+    pre = None
     in_paragraph = False
     list_indent = None
     previous_depth = 0
     blanks, offset = 0, 0
     for line in text.splitlines(keepends=True):
-        depth, content = _quote_content(line)
+        start, offset = offset, offset + len(line)
+        raw = line.rstrip("\r\n")
+        depth, content = _quote_content(raw)
         if depth != previous_depth:
             in_paragraph = False
             list_indent = None
             previous_depth = depth
+        if fence and depth < fence[2]:
+            spans.append((fence[0], start))
+            fence = None
+        if pre and depth < pre[1]:
+            pre = None
+        if fence:
+            marker = _FENCE.fullmatch(content)
+            if depth == fence[2] and marker and marker["marker"].startswith(fence[1]) and not marker["rest"].strip():
+                spans.append((fence[0], offset))
+                fence = None
+            continue
         stripped = content.lstrip(" \t")
         indent = len(content[:len(content) - len(stripped)].expandtabs(4))
-        has_code_indent = indent >= 4
+        opening_pre = _PRE_OPEN.match(stripped) if pre is None and indent < 4 else None
+        if pre or opening_pre:
+            if pre is None:
+                pre = (start, depth)
+                in_paragraph = False
+            if closing := _PRE_CLOSE.search(stripped, opening_pre.end() if opening_pre else 0):
+                spans.append((pre[0], start + len(raw) - len(stripped) + closing.end()))
+                pre = None
+            continue
+        marker = _FENCE.fullmatch(content)
+        if marker and (marker["marker"][0] != "`" or "`" not in marker["rest"]):
+            fence = (start, marker["marker"], depth)
+            in_paragraph = False
+            continue
         if not stripped.strip():
             blanks += 1
             in_paragraph = False
             if blanks >= 2:
                 list_indent = None
-        elif has_code_indent and not in_paragraph and (list_indent is None or indent >= list_indent):
-            spans.append((offset, offset + len(line)))
+        elif indent >= 4 and not in_paragraph and (list_indent is None or indent >= list_indent):
+            spans.append((start, offset))
         else:
             item = _LIST_ITEM.match(stripped)
             if item:
@@ -98,17 +91,32 @@ def _indented_spans(text: str) -> list[tuple[int, int]]:
                 list_indent = None
             blanks = 0
             in_paragraph = not _ATX.match(stripped)
-        offset += len(line)
+    if fence:
+        spans.append((fence[0], len(text)))
     return spans
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    parts = []
+    offset = 0
+    for start, end in spans:
+        parts.extend((text[offset:start], re.sub(r"[^\r\n]", " ", text[start:end])))
+        offset = end
+    parts.append(text[offset:])
+    return "".join(parts)
+
+
+def _escaped(text: str, index: int) -> bool:
+    start = index
+    while start and text[start - 1] == "\\":
+        start -= 1
+    return (index - start) % 2 == 1
 
 
 def _usable_backtick_runs(paragraph: str) -> list[re.Match[str]]:
     runs = []
     for run in _INLINE_FENCE.finditer(paragraph):
-        escape = run.start()
-        while escape and paragraph[escape - 1] == "\\":
-            escape -= 1
-        if (run.start() - escape) % 2:
+        if _escaped(paragraph, run.start()):
             continue
         # Plain PDF extraction preserves both single and double TeX quotation marks.
         quote = _TEX_QUOTES.get(len(run[0]))
@@ -118,29 +126,38 @@ def _usable_backtick_runs(paragraph: str) -> list[re.Match[str]]:
     return runs
 
 
+def _mask_inline_code(paragraph: str) -> str:
+    candidates = []
+    next_by_length: dict[int, int] = {}
+    for run in reversed(_usable_backtick_runs(paragraph)):
+        length = len(run[0])
+        if length in next_by_length:
+            candidates.append((run.start(), next_by_length[length]))
+        next_by_length[length] = run.end()
+
+    close = None
+    for tag in reversed(list(_HTML_CODE_TAG.finditer(paragraph))):
+        if _escaped(paragraph, tag.start()):
+            continue
+        if tag["close"]:
+            close = tag.end()
+        elif close is not None:
+            candidates.append((tag.start(), close))
+
+    # Earlier delimiters own the characters they enclose, regardless of
+    # whether those characters contain HTML tags or Markdown backticks.
+    spans = []
+    covered_until = 0
+    for start, end in sorted(candidates):
+        if start >= covered_until:
+            spans.append((start, end))
+            covered_until = end
+    return _mask_spans(paragraph, spans)
+
+
 def _without_code_literals(text: str) -> str:
-    spans = _fenced_spans(text) + [match.span() for match in _HTML_CODE.finditer(text)]
-    text = _mask_spans(text, spans)
-    text = _mask_spans(text, _indented_spans(text))
-    inline = []
-    for paragraph in _PARAGRAPH_BREAK.split(text):
-        runs = _usable_backtick_runs(paragraph)
-        matching_run: dict[int, int] = {}
-        next_by_length: dict[int, int] = {}
-        for index in range(len(runs) - 1, -1, -1):
-            length = len(runs[index][0])
-            if length in next_by_length:
-                matching_run[index] = next_by_length[length]
-            next_by_length[length] = index
-        covered_until = 0
-        ranges = []
-        for index, run in enumerate(runs):
-            if run.start() < covered_until or index not in matching_run:
-                continue
-            covered_until = runs[matching_run[index]].end()
-            ranges.append((run.start(), covered_until))
-        inline.append(_mask_spans(paragraph, ranges))
-    return "".join(inline)
+    text = _mask_spans(text, _block_code_spans(text))
+    return "".join(_mask_inline_code(paragraph) for paragraph in _PARAGRAPH_BREAK.split(text))
 
 
 def _decode(payload: str) -> bytes:

@@ -68,6 +68,7 @@ def remap_source_blocks(blocks: Sequence[SourceBlock], edits: Sequence[TextEdit]
 # rejects ambiguous occurrences after markup changes. Preserve numeric symbols
 # so, for example, 1.5, 15, -5 and 5% never share an alignment key.
 _MARKUP = re.compile(r"<[A-Za-z/!](?:(?!\n[ \t\r]*\n)[^>]){0,4096}>|(?<=\])\(|&[^;\s]{1,30};")
+_NUMERIC_ENTITY = re.compile(r"&#(?:[0-9]+|[xX][0-9a-fA-F]+);")
 _SIMPLE_LINK_TARGET = re.compile(r"[^\\()<>\"'\r\n]*\)")
 _NUMERIC_PUNCTUATION = ".,:/+−-%‰<>=≤≥≠"
 _FULLWIDTH = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
@@ -113,14 +114,22 @@ def _normalized_markdown(markdown: str) -> tuple[str, list[int], list[int]]:
     position = 0
     while match := _MARKUP.search(markdown, position):
         position = match.end()
-        if match[0] == "(":
+        raw = match[0]
+        decoded = ""
+        if raw == "(":
             end = _link_destination_end(markdown, match.start())
             if end is None:
                 continue
             position = end
+        elif raw.startswith("&"):
+            # Python's HTML parser also accepts prefixes of unknown names.
+            if raw[1:] not in html.entities.html5 and not _NUMERIC_ENTITY.fullmatch(raw):
+                continue
+            decoded = html.unescape(raw)
+            if decoded == raw:
+                continue
         characters.extend((markdown[i], i, i + 1) for i in range(offset, match.start()))
-        if match[0].startswith("&"):
-            characters.extend((char, match.start(), match.end()) for char in html.unescape(match[0]))
+        characters.extend((char, match.start(), match.end()) for char in decoded)
         offset = position
     characters.extend((markdown[i], i, i + 1) for i in range(offset, len(markdown)))
     text = "".join(char.translate(_FULLWIDTH) for char, _, _ in characters)
