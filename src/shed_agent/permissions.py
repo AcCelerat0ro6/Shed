@@ -51,8 +51,8 @@ PermissionMode = Literal["review", "autonomous", "yolo", "strict", "readonly"]
 # - "block" : 确认为交互式挂起假死命令或灾难性自锁命令，前置硬阻断并返回自纠偏提示
 BashDecision = Literal["allow", "ask", "block"]
 
-# 免批只读工具集合（包含基础文件检索工具与故障知识库 RAG 检索工具 kb_search）
-READONLY_TOOLS: frozenset[str] = frozenset({"read", "grep", "find", "ls", "kb_search"})
+# 免批只读工具集合（包含基础文件检索工具、知识库检索工具 kb_search 与学术文献检索工具 search_papers）
+READONLY_TOOLS: frozenset[str] = frozenset({"read", "grep", "find", "ls", "kb_search", "search_papers"})
 
 # 保留公开常量名以兼容外部模块的直接导入引用；实际判定由四层词法规则引擎驱动
 SAFE_BASH_PREFIXES: tuple[str, ...] = (

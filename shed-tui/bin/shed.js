@@ -8,6 +8,7 @@ function parseArgs() {
     workspace: process.env.INIT_CWD || process.cwd(),
     model: undefined,
     mode: "review",
+    profile: undefined,
     continueSession: false,
     resume: undefined,
     sessionName: undefined,
@@ -29,6 +30,8 @@ function parseArgs() {
       options.model = args[++i];
     } else if (arg === "--mode") {
       options.mode = args[++i];
+    } else if (arg === "--profile") {
+      options.profile = args[++i];
     } else if (arg === "-c" || arg === "--continue") {
       options.continueSession = true;
     } else if (arg === "-r" || arg === "--resume") {
@@ -66,6 +69,7 @@ Options:
   -d, --debug             启用事件级 Debug 日志落盘模式
   -w, --workspace <dir>   指定工作区目录 (默认: 当前目录)
   --mode <mode>           权限安全模式: review (默认) | yolo | strict
+  --profile <profile>     运行模式: coding (默认) | research (文献阅读助手)
   -h, --help              查看帮助说明
 `);
       process.exit(0);

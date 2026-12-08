@@ -36,6 +36,8 @@ export interface SessionMessage {
 
 export interface InitializeResult {
   status: string;
+  profile?: "coding" | "research";
+  tools?: string[];
   workspace: string;
   model: string;
   session_id?: string;
@@ -49,6 +51,7 @@ export interface PythonKernelClientOptions {
   workspace?: string;
   model?: string;
   mode?: string;
+  profile?: "coding" | "research";
   pythonExecutable?: string;
   continueSession?: boolean;
   resume?: string | boolean;
@@ -158,6 +161,7 @@ export class PythonKernelClient extends EventEmitter {
       workspace,
       model: this.options.model,
       mode: this.options.mode || "review",
+      profile: this.options.profile,
       continue_session: this.options.continueSession,
       resume: this.options.resume,
       name: this.options.sessionName,

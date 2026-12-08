@@ -30,6 +30,52 @@ def test_empty_batches_do_not_acquire_a_connection_and_read_errors_propagate():
     asyncio.run(run())
 
 
+def test_list_knowledge_by_knowledge_base_id_queries_knowledges_table():
+    """验证 PostgresSearchResultRepository 按库枚举论文元数据以支持全库标签与年份前置筛选。"""
+    async def run():
+        pool = Mock(
+            fetch=AsyncMock(
+                return_value=[
+                    {
+                        "id": "paper-1",
+                        "knowledge_base_id": "kb-ai",
+                        "title": "Self-RAG",
+                        "source": "pdf",
+                        "parse_status": "completed",
+                        "metadata": '{"year": 2024}',
+                        "file_name": "self_rag.pdf",
+                        "channel": "web",
+                        "description": "",
+                        "custom_metadata": '{"tags": ["rag", "iclr"]}',
+                        "enable_status": "enabled",
+                        "file_type": "pdf",
+                    }
+                ]
+            )
+        )
+        repository = PostgresSearchResultRepository(pool)
+
+        assert await repository.list_knowledge_by_knowledge_base_id("") == []
+        assert await repository.list_knowledge_by_knowledge_base_id("   ") == []
+        pool.fetch.assert_not_awaited()
+
+        docs = await repository.list_knowledge_by_knowledge_base_id("kb-ai")
+        pool.fetch.assert_awaited_once()
+        sql_arg, kb_arg = pool.fetch.call_args.args
+        assert "FROM knowledges" in sql_arg
+        assert "knowledge_base_id = $1" in sql_arg
+        assert "deleted_at IS NULL" in sql_arg
+        assert kb_arg == "kb-ai"
+        assert len(docs) == 1
+        assert docs[0].id == "paper-1"
+        assert docs[0].knowledge_base_id == "kb-ai"
+        assert docs[0].enable_status == "enabled"
+        assert docs[0].file_type == "pdf"
+        assert docs[0].get_metadata() == {"year": "2024"}
+
+    asyncio.run(run())
+
+
 @asynccontextmanager
 async def _database(*, bootstrap=True):
     """Run against a dedicated test database in an isolated schema, using the shipped DDL."""

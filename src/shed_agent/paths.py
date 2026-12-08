@@ -8,7 +8,13 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
-__all__ = ["AgentPaths"]
+__all__ = ["AgentPaths", "local_storage_root"]
+
+
+def local_storage_root(override: str | Path | None = None) -> Path:
+    """Resolve the shared root for local RAG originals and images."""
+    configured = override or os.getenv("LOCAL_STORAGE_BASE_DIR")
+    return Path(configured or (AgentPaths().home / "storage")).expanduser().resolve()
 
 
 @dataclass(frozen=True, slots=True)

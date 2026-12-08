@@ -126,6 +126,8 @@ class Agent:
         self.message_queue = MessageQueue(
             steering_mode=steering_mode, followup_mode=followup_mode
         )
+        # 可选出队回调：允许外层在排队消息真正生效时同步切换轮次上下文或改写消息内容
+        self.on_dequeue_message: Callable[[QueuedMessage], Message | MessageContent] | None = None
         # 管理后台异步子进程任务，完成后向消息队列投递通知
         self.background_runner = BackgroundRunner(self.message_queue)
 
@@ -273,28 +275,34 @@ class Agent:
 
         return unsubscribe
 
-    def steer(self, message: MessageContent) -> None:
+    def steer(self, message: MessageContent, *, metadata: dict[str, Any] | None = None) -> None:
         """注入即时转向指令，在下一个安全检查点干预模型执行路线。"""
-        self.message_queue.add_steering(message)
+        self.message_queue.add_steering(message, metadata=metadata)
 
-    def follow_up(self, message: MessageContent) -> None:
+    def follow_up(self, message: MessageContent, *, metadata: dict[str, Any] | None = None) -> None:
         """追加排队追问指令，在当前任务完成后自动开启下一阶段执行。"""
-        self.message_queue.add_followup(message)
+        self.message_queue.add_followup(message, metadata=metadata)
 
     def clear_queue(self) -> list[QueuedMessage]:
         """清空当前排队的干预消息（包含 Steering 与 Follow-up），并返回被清除的消息列表。"""
         return self.message_queue.clear()
 
-    def _get_steering_messages(self) -> Sequence[MessageContent]:
+    def _get_steering_messages(self) -> Sequence[Message | MessageContent]:
         """为底层循环提取当前排队的 steering 消息。"""
         if self.message_queue.has_steering():
-            return [m.content for m in self.message_queue.get_steering_messages()]
+            items = self.message_queue.get_steering_messages()
+            if self.on_dequeue_message is not None:
+                return [self.on_dequeue_message(m) for m in items]
+            return [m.content for m in items]
         return []
 
-    def _get_follow_up_messages(self) -> Sequence[MessageContent]:
+    def _get_follow_up_messages(self) -> Sequence[Message | MessageContent]:
         """为底层循环提取当前排队的 follow-up 消息。"""
         if self.message_queue.has_followup():
-            return [m.content for m in self.message_queue.get_followup_messages()]
+            items = self.message_queue.get_followup_messages()
+            if self.on_dequeue_message is not None:
+                return [self.on_dequeue_message(m) for m in items]
+            return [m.content for m in items]
         return []
 
     async def prompt_stream(self, user_input: MessageContent) -> AsyncIterator[Event]:

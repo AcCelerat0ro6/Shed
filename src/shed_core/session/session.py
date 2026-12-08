@@ -252,22 +252,28 @@ class Session:
                         from .assets import load_image_asset
 
                         loaded_b64 = load_image_asset(self.path.parent, asset_path)
-                        part = {
+                        hydrated_img = {
                             "type": "image",
                             "data": loaded_b64,
                             "mime_type": part.get("mime_type", "image/png"),
                         }
+                        if part.get("label"):
+                            hydrated_img["label"] = str(part["label"])
+                        part = hydrated_img
                         has_hydrated = True
                     except Exception:
                         # 资产文件丢失或读取异常时保留原块结构，避免阻断会话加载
                         pass
                 elif raw_data and "asset_path" in part:
                     # 已有内联数据时剥离冗余的 asset_path 字段
-                    part = {
+                    hydrated_img = {
                         "type": "image",
                         "data": raw_data,
                         "mime_type": part.get("mime_type", "image/png"),
                     }
+                    if part.get("label"):
+                        hydrated_img["label"] = str(part["label"])
+                    part = hydrated_img
                     has_hydrated = True
             hydrated_blocks.append(part)
         if has_hydrated:

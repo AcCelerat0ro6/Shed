@@ -47,6 +47,8 @@ def entry_to_json_line(entry: SessionEntry, assets_dir: Path | None = None) -> s
                             "height": meta["height"],
                             "size_bytes": meta["size_bytes"],
                         }
+                        if part.get("label"):
+                            spilled_block["label"] = str(part["label"])
                         new_content.append(spilled_block)
                         continue
                 new_content.append(part)

@@ -466,6 +466,7 @@ async def _execute_tools_turn(
                         result=text_view,
                         is_error=is_err,
                         terminate=effective_terminate,
+                        meta=dict(res.meta),
                     )
                 )
                 if inspect.isawaitable(decision):

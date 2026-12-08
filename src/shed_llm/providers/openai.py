@@ -3,6 +3,7 @@
 
 import inspect
 import json
+import re
 from collections.abc import AsyncIterator, Iterator
 
 import openai
@@ -65,6 +66,48 @@ class _ToolCallAccumulator:
         return out
 
 
+_FIGURE_MAP_RE = re.compile(r"Figure\s+(\d+)\s+corresponds\s+to\s+(.+)")
+
+
+def _extract_tool_image_blocks(msg: Message) -> list[dict]:
+    """从多模态 tool 消息中提取图表来源标签与 OpenAI `image_url` 交替块列表。"""
+    if not isinstance(msg.content, list):
+        return []
+    image_parts = [
+        part for part in msg.content if isinstance(part, dict) and part.get("type") == "image" and part.get("data")
+    ]
+    if not image_parts:
+        return []
+
+    # 从工具文本中解析备用图表-引用映射（如 "Figure 1 corresponds to [c2] (Self-RAG)"）
+    fallback_labels: dict[int, str] = {}
+    for match in _FIGURE_MAP_RE.finditer(msg.text_content):
+        idx = int(match.group(1))
+        desc = match.group(2).strip()
+        if desc:
+            fallback_labels[idx] = f"检索图表，对应 {desc}"
+
+    meta = msg.metadata or {}
+    tool_name = str(meta.get("tool_name") or "").strip()
+    tool_call_id = str(meta.get("tool_call_id") or "").strip()
+    blocks: list[dict] = []
+    for idx, part in enumerate(image_parts, start=1):
+        label = str(part.get("label") or "").strip()
+        if not label:
+            label = fallback_labels.get(idx, "")
+        if not label:
+            source_hint = tool_name or tool_call_id or "tool"
+            label = f"工具返回图表（{source_hint}，图 {idx}）"
+        blocks.append({"type": "text", "text": label})
+        blocks.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{part['mime_type']};base64,{part['data']}"},
+            }
+        )
+    return blocks
+
+
 class OpenAIProvider(Provider):
     """OpenAI 协议 Provider 实现。"""
 
@@ -86,16 +129,50 @@ class OpenAIProvider(Provider):
         self.async_client = openai.AsyncOpenAI(**kwargs)
 
     def _convert_messages(self, messages: list[Message]) -> list[dict]:
-        """将统一 Message 列表转换为 OpenAI Chat Completions 协议消息格式。"""
-        result = []
+        """将统一 Message 列表转换为 OpenAI Chat Completions 协议消息格式。
+
+        说明：Chat Completions 的 `role: "tool"` 仅接受文本；为确保工具返回的图表
+        能完整送达视觉模型且不破坏 `assistant(tool_calls) -> tool...` 的连续性，
+        适配器会先连续输出整批并行 `tool` 消息（保留其文本与 `tool_call_id`），
+        再于该批次末尾追加一条仅用于本次 API 请求的 `role: "user"` 补图消息，
+        交替放入图表来源标签与 `image_url` 块。
+        """
+        result: list[dict] = []
+        pending_tool_images: list[dict] = []
+
+        def _flush_tool_images() -> None:
+            if pending_tool_images:
+                result.append({"role": "user", "content": list(pending_tool_images)})
+                pending_tool_images.clear()
+
         for msg in messages:
-            content = msg.content if isinstance(msg.content, str) else [
-                part if part["type"] == "text" else {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{part['mime_type']};base64,{part['data']}"},
-                }
-                for part in msg.content
-            ]
+            if msg.role == "tool" and msg.metadata:
+                result.append(
+                    {
+                        "role": "tool",
+                        "content": msg.text_content,
+                        "tool_call_id": msg.metadata.get("tool_call_id", ""),
+                    }
+                )
+                pending_tool_images.extend(_extract_tool_image_blocks(msg))
+                continue
+
+            # 离开连续 tool 批次前，统一追加本批次收集到的图表补图消息
+            _flush_tool_images()
+
+            content = (
+                msg.content
+                if isinstance(msg.content, str)
+                else [
+                    part
+                    if part["type"] == "text"
+                    else {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{part['mime_type']};base64,{part['data']}"},
+                    }
+                    for part in msg.content
+                ]
+            )
             if msg.role in ("system", "developer"):
                 result.append({"role": msg.role, "content": msg.text_content})
             elif msg.role == "assistant" and msg.metadata and "tool_calls" in msg.metadata:
@@ -118,16 +195,10 @@ class OpenAIProvider(Provider):
                     )
                 else:
                     result.append({"role": "assistant", "content": content or ""})
-            elif msg.role == "tool" and msg.metadata:
-                result.append(
-                    {
-                        "role": "tool",
-                        "content": msg.text_content,
-                        "tool_call_id": msg.metadata.get("tool_call_id", ""),
-                    }
-                )
             else:
                 result.append({"role": msg.role, "content": content})
+
+        _flush_tool_images()
         return result
 
     @staticmethod

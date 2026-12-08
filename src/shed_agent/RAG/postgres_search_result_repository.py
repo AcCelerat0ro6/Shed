@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import fields
 from typing import TYPE_CHECKING
 
+from .qa_resolution import ListedKnowledge
 from .search import CitationSource, SourceLocator, SourceLocators
 from .search_result_repository import SearchChunk, SearchKnowledge
 
@@ -22,6 +23,16 @@ _KNOWLEDGE_BATCH = """
            custom_metadata::text AS custom_metadata
       FROM knowledges
      WHERE id = ANY($1::varchar[]) AND deleted_at IS NULL
+"""
+
+_KNOWLEDGE_BY_BASE = """
+    SELECT id, knowledge_base_id, COALESCE(title, '') AS title, COALESCE(source, '') AS source,
+           COALESCE(parse_status, '') AS parse_status, metadata::text AS metadata,
+           COALESCE(file_name, '') AS file_name, COALESCE(channel, '') AS channel, COALESCE(description, '') AS description,
+           custom_metadata::text AS custom_metadata,
+           COALESCE(enable_status, '') AS enable_status, COALESCE(file_type, '') AS file_type
+      FROM knowledges
+     WHERE knowledge_base_id = $1 AND deleted_at IS NULL
 """
 
 _CHUNK_SELECT = """
@@ -94,6 +105,13 @@ class PostgresSearchResultRepository:
             return []
         rows = await self._database.fetch(_KNOWLEDGE_BATCH, list(ids))
         return [SearchKnowledge(**row) for row in rows]
+
+    async def list_knowledge_by_knowledge_base_id(self, kb_id: str) -> list[ListedKnowledge]:
+        """按知识库 ID 枚举全部未软删除文档元数据，满足 `QAKnowledgeRepository` 协议以支持全库标签与年份前置筛选。"""
+        if not kb_id or not kb_id.strip():
+            return []
+        rows = await self._database.fetch(_KNOWLEDGE_BY_BASE, kb_id)
+        return [ListedKnowledge(**row) for row in rows]
 
     async def list_chunks_by_ids(self, ids: Sequence[str]) -> list[SearchChunk]:
         return await self._read_chunks(_CHUNK_BATCH, ids)

@@ -102,3 +102,17 @@ def test_format_cwd_section():
     cwd_sec = format_cwd_section(path)
     normalized_path = str(path.resolve()).replace("\\", "/")
     assert cwd_sec == f"<cwd>\n{normalized_path}\n</cwd>"
+
+
+def test_format_rules_section_without_default_coding_rules():
+    """验证 include_default_rules=False 时不混入编码默认规则与 bash 降级规则。"""
+    t_bash = _make_dummy_tool("bash", snippet="Execute bash", guidelines=["Custom bash rule"])
+    rules = format_rules_section([t_bash], prompt_guidelines=["Research rule"], include_default_rules=False)
+    assert "- Custom bash rule" in rules
+    assert "- Research rule" in rules
+    assert "Be concise in your responses" not in rules
+    assert "Show file paths clearly when working with files" not in rules
+    assert "Use bash for file operations" not in rules
+
+    empty_rules = format_rules_section([], include_default_rules=False)
+    assert empty_rules == "<rules>\n(none)\n</rules>"

@@ -11,11 +11,11 @@ import socket
 from collections.abc import AsyncIterable, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Protocol
 
 import httpx
 
+from ..paths import local_storage_root
 from .image_evidence import image_infos
 from .image_rerank import MAX_IMAGE_BYTES
 from .knowledgebase_search import KnowledgeBaseRepository
@@ -197,7 +197,7 @@ class KnowledgeImageReader:
 
 
 def _read_local(relative: str) -> bytes:
-    base = Path(os.getenv("LOCAL_STORAGE_BASE_DIR") or "/data/files").resolve()
+    base = local_storage_root()
     path = (base / relative.lstrip("/")).resolve(strict=True)
     if not path.is_relative_to(base):
         raise ValueError("image path is outside the storage directory")

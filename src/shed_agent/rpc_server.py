@@ -19,7 +19,9 @@ from shed_core.session.entries import (
 )
 from shed_llm.auth.manager import AuthManager
 from shed_agent.agent import ShedAgent
+from shed_agent.citations import CitationEntry, CitationRegistry
 from shed_agent.macro import MacroEngine
+from shed_agent.paper_reference import PaperScopeHook, ReaderContext
 from shed_agent.rpc import ModelRpcMixin, SessionRpcMixin, SystemRpcMixin, require_agent
 from shed_agent.model_catalog import (
     resolve_initial_llm,
@@ -38,6 +40,7 @@ from shed_agent.session_ops import (
     estimate_model_cost,
 )
 from shed_agent.settings import Settings, load_settings
+from shed_agent.tools import create_default_research_runtime
 from shed_agent.tracer import DebugEventTracer
 
 __all__ = ["RpcServer"]
@@ -62,6 +65,9 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
         agent: ShedAgent | None = None,
         llm: Any | None = None,
         paths: AgentPaths | None = None,
+        default_profile: str | None = None,
+        search_papers_runtime: Any | None = None,
+        research_runtime_factory: Any | None = None,
     ):
         self.stdin = stdin or sys.stdin
         self.stdout = stdout or sys.stdout
@@ -69,6 +75,12 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
         self.agent = agent
         self.llm = llm
         self.paths = paths
+        self._default_profile = default_profile
+        self._active_profile: str | None = None
+        self._search_papers_runtime = search_papers_runtime
+        self._research_runtime_factory = research_runtime_factory
+        self._active_reader_context: ReaderContext | None = None
+        self._research_options: dict[str, Any] = {}
         self.macro_engine: MacroEngine = MacroEngine(
             workspace=agent.workspace if agent else None,
             paths=paths,
@@ -168,6 +180,127 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
                 return str(mod)
         return "default"
 
+    def _emit_citations_notification(self, entries: tuple[CitationEntry, ...], tool_call_id: str) -> None:
+        """将侧信道捕获到的引文坐标实时推送给 RPC 前端，支持可点击高亮。"""
+        self.send_notification(
+            "event",
+            {
+                "type": "citations_updated",
+                "toolCallId": tool_call_id,
+                "citations": [entry.to_dict() for entry in entries],
+            },
+        )
+
+    @staticmethod
+    def _parse_reader_context(raw: Any) -> ReaderContext | None:
+        if not isinstance(raw, dict):
+            return None
+        kb_ids = raw.get("default_kb_ids") or raw.get("defaultKbIds") or ()
+        tag_ids = raw.get("default_tag_ids") or raw.get("defaultTagIds") or ()
+        page_raw = raw.get("active_page") if "active_page" in raw else raw.get("activePage")
+        active_page = int(page_raw) if isinstance(page_raw, int) else None
+        return ReaderContext(
+            active_paper_id=str(raw.get("active_paper_id") or raw.get("activePaperId") or ""),
+            active_paper_title=str(raw.get("active_paper_title") or raw.get("activePaperTitle") or ""),
+            active_page=active_page,
+            selected_text=str(raw.get("selected_text") or raw.get("selectedText") or ""),
+            default_kb_ids=tuple(str(x) for x in kb_ids if str(x).strip()),
+            default_tag_ids=tuple(str(x) for x in tag_ids if str(x).strip()),
+        )
+
+    def _resolve_research_runtime(
+        self,
+        workspace_path: Path,
+        settings: Settings | None,
+        params: dict[str, Any],
+    ) -> Any:
+        """解析研究模式检索运行时：优先外部注入，次之自定义工厂，默认装配开箱可用懒加载运行时。"""
+        runtime = self._search_papers_runtime
+        if runtime is None and callable(self._research_runtime_factory):
+            runtime = self._research_runtime_factory(workspace_path, settings, params)
+        if runtime is None:
+            runtime = create_default_research_runtime(workspace_path, settings, params)
+        return runtime
+
+    def _build_agent(
+        self,
+        *,
+        workspace_path: Path,
+        llm: Any,
+        session: Session,
+        permission_gate: PermissionGate | None,
+        skill_dirs: list[Path],
+        settings: Settings | None,
+        params: dict[str, Any] | None = None,
+        profile_override: str | None = None,
+    ) -> tuple[ShedAgent, str]:
+        """统一装配 coding / research 模式 ShedAgent（供 initialize / session_resume / session_new 共用）。"""
+        req_params = params or {}
+        raw_profile = (
+            profile_override
+            or req_params.get("profile")
+            or self._active_profile
+            or self._default_profile
+            or os.environ.get("SHED_AGENT_PROFILE")
+            or (settings.default_agent_profile if settings is not None else "coding")
+        )
+        effective_profile = "research" if str(raw_profile).strip().lower() == "research" else "coding"
+        self._active_profile = effective_profile
+
+        merged_research_opts = dict(self._research_options)
+        if "paperAliases" in req_params or "paper_aliases" in req_params:
+            merged_research_opts["paper_aliases"] = req_params.get("paperAliases") or req_params.get("paper_aliases")
+        if "tagAliases" in req_params or "tag_aliases" in req_params:
+            merged_research_opts["tag_aliases"] = req_params.get("tagAliases") or req_params.get("tag_aliases")
+        if "language" in req_params and req_params.get("language"):
+            merged_research_opts["language"] = str(req_params["language"])
+        if "citations_enabled" in req_params:
+            merged_research_opts["citations_enabled"] = bool(req_params["citations_enabled"])
+        for kb_key in ("kb_ids", "kbIds", "research_kb_ids", "researchKbIds"):
+            if kb_key in req_params:
+                merged_research_opts[kb_key] = req_params[kb_key]
+        self._research_options = merged_research_opts
+
+        runtime = None
+        citation_registry = None
+        scope_hook = None
+        if effective_profile == "research" or self._search_papers_runtime is not None:
+            runtime = self._resolve_research_runtime(workspace_path, settings, merged_research_opts)
+            citation_registry = CitationRegistry(on_citations=self._emit_citations_notification)
+            runtime.citation_registry = citation_registry
+            initial_reader = self._parse_reader_context(
+                req_params.get("readerContext") or req_params.get("reader_context")
+            )
+            if initial_reader is not None:
+                self._active_reader_context = initial_reader
+            scope_hook = PaperScopeHook(
+                paper_aliases=merged_research_opts.get("paper_aliases"),
+                tag_aliases=merged_research_opts.get("tag_aliases"),
+                reader_context=lambda: self._active_reader_context,
+            )
+
+        research_language = str(
+            merged_research_opts.get("language")
+            or (settings.research_language if settings is not None else "zh-CN")
+        )
+        citations_enabled = bool(merged_research_opts.get("citations_enabled", True))
+        agent = ShedAgent(
+            workspace=workspace_path,
+            llm=llm,
+            session=session,
+            permission_gate=permission_gate,
+            skill_dirs=skill_dirs,
+            agent_profile=effective_profile,
+            search_papers_runtime=runtime,
+            citation_registry=citation_registry,
+            paper_scope_hook=scope_hook,
+            reader_context=lambda: self._active_reader_context,
+            on_reader_context_change=lambda ctx: setattr(self, "_active_reader_context", ctx),
+            research_language=research_language,
+            citations_enabled=citations_enabled,
+        )
+        return agent, effective_profile
+
     async def _handle_initialize(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         workspace_path = Path(params.get("workspace", ".")).resolve()
         paths = self.paths or AgentPaths()
@@ -219,12 +352,14 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
 
         gate = PermissionGate(mode=mode) if mode else None
         skill_dirs = get_all_skill_dirs(workspace_path, paths)
-        self.agent = ShedAgent(
-            workspace=workspace_path,
+        self.agent, effective_profile = self._build_agent(
+            workspace_path=workspace_path,
             llm=llm,
             session=target_session,
             permission_gate=gate,
             skill_dirs=skill_dirs,
+            settings=settings,
+            params=params,
         )
 
         if initial_name := params.get("name"):
@@ -269,6 +404,8 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             req_id,
             result={
                 "status": "ok",
+                "profile": effective_profile,
+                "tools": sorted(self.agent.registry._tools.keys()) if hasattr(self.agent.registry, "_tools") else [],
                 "workspace": str(workspace_path),
                 "model": actual_model,
                 "provider": actual_provider,
@@ -303,16 +440,33 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             )
 
         # content 支持有序内容块；旧客户端仍可使用 text。
+        # 严格禁止在判断排队/获取执行锁前修改共享 _active_reader_context，防止排队追问污染正在执行的检索范围！
         content = params.get("content", params.get("text", ""))
+        has_reader_context = "readerContext" in params or "reader_context" in params
+        requested_reader_context = (
+            self._parse_reader_context(
+                params.get("readerContext") if "readerContext" in params else params.get("reader_context")
+            )
+            if has_reader_context
+            else None
+        )
         streaming_behavior = params.get("streamingBehavior") or params.get("streaming_behavior")
 
-        # 若已有活跃 prompt 在执行，按流式策略转为 steer 或 follow_up，避免并发任务竞态
+        # 若已有活跃 prompt 在执行，按流式策略转为 steer 或 follow_up，并随队列项保存新阅读器作用域
         if self._is_prompt_running:
             if streaming_behavior == "steer":
-                self.agent.steer(content)
+                self.agent.steer(
+                    content,
+                    reader_context=requested_reader_context,
+                    has_reader_context=has_reader_context,
+                )
                 return self.send_response(req_id, result={"status": "ok", "action": "steered"})
             elif streaming_behavior in {"followUp", "followup"}:
-                self.agent.follow_up(content)
+                self.agent.follow_up(
+                    content,
+                    reader_context=requested_reader_context,
+                    has_reader_context=has_reader_context,
+                )
                 return self.send_response(req_id, result={"status": "ok", "action": "queued"})
 
         current_task = asyncio.current_task()
@@ -320,8 +474,17 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
         try:
             async with self._prompt_lock:
                 self._is_prompt_running = True
+                # 获取本轮执行权后再固定本轮阅读器作用域
+                turn_reader_context = (
+                    requested_reader_context if has_reader_context else self._active_reader_context
+                )
+                self._active_reader_context = turn_reader_context
                 try:
-                    async for event in self.agent.run_stream(content):
+                    async for event in self.agent.run_stream(
+                        content,
+                        reader_context=turn_reader_context,
+                        has_reader_context=True,
+                    ):
                         if isinstance(event, MessageEnd) and event.message and event.message.role == "assistant":
                             meta = event.message.metadata or {}
                             usage = meta.get("usage")
@@ -381,6 +544,11 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
                             },
                             "contextWindow": ctx_win,
                         }
+                        rendered_cit = getattr(self.agent, "last_rendered_citations", None)
+                        if rendered_cit is not None and type(event).__name__ == "AgentEnd":
+                            stats["citations"] = [c.to_dict() for c in rendered_cit.citations]
+                            if rendered_cit.invalid_handles:
+                                stats["invalidCitations"] = list(rendered_cit.invalid_handles)
 
                         serialized = serialize_event(event, stats=stats)
                         self.send_notification("event", serialized)
@@ -401,7 +569,19 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             if "content" in params
             else (params.get("message") or params.get("prompt") or params.get("text") or "")
         )
-        self.agent.steer(message)
+        has_reader_context = "readerContext" in params or "reader_context" in params
+        requested_reader_context = (
+            self._parse_reader_context(
+                params.get("readerContext") if "readerContext" in params else params.get("reader_context")
+            )
+            if has_reader_context
+            else None
+        )
+        self.agent.steer(
+            message,
+            reader_context=requested_reader_context,
+            has_reader_context=has_reader_context,
+        )
         return self.send_response(req_id, result={"status": "ok"})
 
     @require_agent
@@ -411,7 +591,19 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             if "content" in params
             else (params.get("message") or params.get("prompt") or params.get("text") or "")
         )
-        self.agent.follow_up(message)
+        has_reader_context = "readerContext" in params or "reader_context" in params
+        requested_reader_context = (
+            self._parse_reader_context(
+                params.get("readerContext") if "readerContext" in params else params.get("reader_context")
+            )
+            if has_reader_context
+            else None
+        )
+        self.agent.follow_up(
+            message,
+            reader_context=requested_reader_context,
+            has_reader_context=has_reader_context,
+        )
         return self.send_response(req_id, result={"status": "ok"})
 
     def _handle_abort(self, req_id: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -539,10 +731,16 @@ async def main() -> None:
     parser.add_argument("--no-session", action="store_true", help="内存无痕模式")
     parser.add_argument("--new-session", action="store_true", help="强制开启新会话")
     parser.add_argument("-d", "--debug", action="store_true", help="启用事件级 Debug 日志落盘模式")
+    parser.add_argument(
+        "--profile",
+        choices=("coding", "research"),
+        default=None,
+        help="Agent 运行模式：coding（编码助手）或 research（文献阅读助手）",
+    )
     args = parser.parse_args()
 
-    server = RpcServer()
-    # 如果指定了启动工作区或模型，先行执行预初始化
+    server = RpcServer(default_profile=args.profile)
+    # 如果指定了启动工作区、模式或模型，先行执行预初始化
     if (
         args.workspace != "."
         or args.model is not None
@@ -551,6 +749,7 @@ async def main() -> None:
         or args.name is not None
         or args.thinking is not None
         or args.no_session
+        or args.profile is not None
     ):
         await server.handle_request(
             {
@@ -560,6 +759,7 @@ async def main() -> None:
                 "params": {
                     "workspace": args.workspace,
                     "model": args.model,
+                    "profile": args.profile,
                     "continue_session": args.continue_session,
                     "resume": args.resume,
                     "name": args.name,

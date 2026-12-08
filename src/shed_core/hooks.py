@@ -12,7 +12,7 @@ import contextlib
 import inspect
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from shed_llm import Message  # pyright: ignore[reportMissingImports]
@@ -54,13 +54,14 @@ class ToolCallHook:
 
 @dataclass(frozen=True)
 class ToolResultHook:
-    """工具执行后拦截点：用于审查或改写工具返回内容及终止标记。"""
+    """工具执行后拦截点：用于审查或改写工具返回内容、读取侧信道元数据及终止标记。"""
 
     tool_call_id: str
     tool_name: str
     result: str
     is_error: bool
     terminate: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

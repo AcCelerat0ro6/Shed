@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from copy import deepcopy
@@ -118,6 +119,46 @@ def _snap_cut_to_group(messages: list[Message], cut: int) -> int:
     return cut
 
 
+def _has_image_parts(msg: Message) -> bool:
+    """判断消息正文中是否包含多模态图片块。"""
+    return isinstance(msg.content, list) and any(
+        isinstance(part, dict) and part.get("type") == "image" for part in msg.content
+    )
+
+
+def _unseen_multimodal_tool_group_start(messages: list[Message]) -> int | None:
+    """定位尚未送入模型的含图表多模态工具调用组起始下标（仅保护未阅图表，不阻断纯文本历史压缩）。
+
+    判定逻辑：
+    - 找出消息流中最后一条 `role == "assistant"` 的下标 `last_assistant_idx`；
+    - 仅当其后存在包含图片块（`_has_image_parts`）的 `role == "tool"` 消息时
+      （无论其后是否紧跟 `user` steering 转向消息），才返回包含发起该批次调用的
+      `assistant(tool_calls)` 在内的安全保护起点下标；
+    - 对于纯文本工具结果或已落盘为文本预览的历史日志返回 `None`，不阻断常规历史压缩。
+    """
+    last_assistant_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].role == "assistant":
+            last_assistant_idx = idx
+            break
+
+    first_unseen_mm_tool_idx: int | None = None
+    for idx in range(last_assistant_idx + 1, len(messages)):
+        if messages[idx].role == "tool" and _has_image_parts(messages[idx]):
+            first_unseen_mm_tool_idx = idx
+            break
+
+    if first_unseen_mm_tool_idx is None:
+        return None
+
+    protected_start = (
+        last_assistant_idx
+        if last_assistant_idx >= 0 and _has_tool_calls(messages[last_assistant_idx])
+        else first_unseen_mm_tool_idx
+    )
+    return _snap_cut_to_group(messages, protected_start)
+
+
 def _truncate_middle(text: str, max_chars: int, head_ratio: float = 0.3) -> str:
     """头尾保留、中间截断（Middle-Out Truncation）。
 
@@ -165,36 +206,136 @@ def _truncate_middle(text: str, max_chars: int, head_ratio: float = 0.3) -> str:
     )
 
 
+def _image_ext_from_mime(mime_type: str) -> str:
+    """根据 MIME 类型推断落盘图片文件扩展名。"""
+    normalized = mime_type.lower().split(";")[0].strip()
+    return {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+        "image/gif": "gif",
+    }.get(normalized, "bin")
+
+
 def budget_tool_results(
-    messages: list[Message], max_chars: int = 20000, results_dir: Path | None = None
+    messages: list[Message],
+    max_chars: int = 20000,
+    results_dir: Path | None = None,
+    *,
+    preserve_unseen_multimodal: bool = True,
 ) -> list[Message]:
-    """第一级免费压缩层：将超长工具输出落盘外存并替换为精简头尾预览（零 LLM 调用成本）。
+    """第一级免费压缩层：将超长纯文本或历史多模态工具输出落盘外存并替换为精简预览（零 LLM 调用成本）。
 
     处理逻辑：
-    - 扫描消息流中纯文本长度超过 `max_chars` 的 `tool` 角色消息；
-    - 将完整原始输出写入 `<results_dir>/<tool_call_id>.txt` 文件；
-    - 在返回的视图副本中将其内容替换为包含文件路径与 2000 字符头尾预览的 `<persisted-output>` 块；
+    - 扫描消息流中纯文本或等效字符数（文本 + 图片等效权重）超过 `max_chars` 的 `tool` 角色消息；
+    - 纯文本消息：将完整原始输出写入 `<results_dir>/<tool_call_id>.txt`；
+    - **未阅多模态工具消息保护**（位于消息流中最后一条 `assistant` 消息之后的 `tool` 批次，
+      即使其后紧随 `user` steering 转向消息也尚未送交模型请求）：
+      在模型首次看到图表并产生回复前保留全部图片块不被移除（若仅文本部分超过 `max_chars`，
+      仅落盘文本并保留图片块；若文本未超 `max_chars`，整条消息原样保留）；待模型已阅并产出
+      后续 `assistant` 消息成为历史结果后，再按历史规则整体落盘；
+    - 历史多模态列表消息：将完整文本写入 `<results_dir>/<tool_call_id>.txt`，并将内联图片解码落盘为
+      `<results_dir>/<tool_call_id>_img_<n>.<ext>`（若仅有 `asset_path` 则保留路径引用），替换为纯文本预览；
     - 若未配置 `results_dir` 或磁盘写入异常，静默保留原消息内容以保证健壮性。
     """
     result = list(messages)
+    last_assistant_idx = -1
+    if preserve_unseen_multimodal:
+        for idx in range(len(result) - 1, -1, -1):
+            if result[idx].role == "assistant":
+                last_assistant_idx = idx
+                break
+
     for i, m in enumerate(result):
-        if m.role != "tool" or not isinstance(m.content, str) or len(m.content) <= max_chars:
+        if m.role != "tool":
             continue
-        if results_dir is None:
+        if isinstance(m.content, str):
+            if len(m.content) <= max_chars or results_dir is None:
+                continue
+            try:
+                results_dir.mkdir(parents=True, exist_ok=True)
+                tid = str(m.metadata.get("tool_call_id", i)) if m.metadata else str(i)
+                path = results_dir / f"{tid}.txt"
+                _ = path.write_text(m.content, encoding="utf-8")
+            except OSError:
+                continue  # 写盘失败时降级保留原文，绝不破坏消息流
+            preview = _truncate_middle(m.content, 2000)
+            result[i] = result[i].model_copy(
+                update={
+                    "content": f"<persisted-output>\nFull: {path}\nPreview:\n{preview}\n</persisted-output>",
+                }
+            )
             continue
-        try:
-            results_dir.mkdir(parents=True, exist_ok=True)
-            tid = str(m.metadata.get("tool_call_id", i)) if m.metadata else str(i)
-            path = results_dir / f"{tid}.txt"
-            _ = path.write_text(m.content, encoding="utf-8")
-        except OSError:
-            continue  # 写盘失败时降级保留原文，绝不破坏消息流
-        preview = _truncate_middle(m.content, 2000)
-        result[i] = result[i].model_copy(
-            update={
-                "content": f"<persisted-output>\nFull: {path}\nPreview:\n{preview}\n</persisted-output>",
-            }
-        )
+
+        if isinstance(m.content, list):
+            raw_text = m.text_content
+            image_parts = [p for p in m.content if isinstance(p, dict) and p.get("type") == "image"]
+            is_unseen_multimodal = preserve_unseen_multimodal and bool(image_parts) and i > last_assistant_idx
+            if is_unseen_multimodal:
+                # 本轮刚返回的图文证据尚未交给模型看过：绝不剥离图片块；仅当文字本身超过 max_chars 时单独落盘文本
+                if len(raw_text) <= max_chars or results_dir is None:
+                    continue
+                try:
+                    results_dir.mkdir(parents=True, exist_ok=True)
+                    tid = str(m.metadata.get("tool_call_id", i)) if m.metadata else str(i)
+                    path = results_dir / f"{tid}.txt"
+                    _ = path.write_text(raw_text, encoding="utf-8")
+                except OSError:
+                    continue
+                preview = _truncate_middle(raw_text, 2000)
+                preview_block = f"<persisted-output>\nFull: {path}\nPreview:\n{preview}\n</persisted-output>"
+                result[i] = result[i].model_copy(
+                    update={"content": [{"type": "text", "text": preview_block}, *image_parts]}
+                )
+                continue
+
+            equiv_chars = _msg_chars(m)
+            if len(raw_text) <= max_chars and equiv_chars <= max_chars:
+                continue
+            if results_dir is None:
+                continue
+            try:
+                results_dir.mkdir(parents=True, exist_ok=True)
+                tid = str(m.metadata.get("tool_call_id", i)) if m.metadata else str(i)
+                saved_images: list[str] = []
+                for img_idx, part in enumerate(image_parts, start=1):
+                    mime = str(part.get("mime_type", "image/png"))
+                    label = str(part.get("label", "")).strip()
+                    raw_b64 = str(part.get("data", "")).strip() if part.get("data") else ""
+                    asset_path = str(part.get("asset_path", "")).strip() if part.get("asset_path") else ""
+                    if raw_b64:
+                        ext = _image_ext_from_mime(mime)
+                        img_path = results_dir / f"{tid}_img_{img_idx}.{ext}"
+                        try:
+                            img_path.write_bytes(base64.b64decode(raw_b64))
+                            entry_desc = f"{img_path} ({label})" if label else str(img_path)
+                        except Exception:
+                            entry_desc = f"inline-image-{img_idx} ({mime})"
+                        saved_images.append(entry_desc)
+                    elif asset_path:
+                        entry_desc = f"{asset_path} ({label})" if label else asset_path
+                        saved_images.append(entry_desc)
+
+                path = results_dir / f"{tid}.txt"
+                persisted_body = raw_text
+                if saved_images:
+                    manifest = "\n".join(f"- {item}" for item in saved_images)
+                    persisted_body = (
+                        f"{raw_text}\n\n[Offloaded images ({len(saved_images)})]\n{manifest}"
+                        if raw_text
+                        else f"[Offloaded images ({len(saved_images)})]\n{manifest}"
+                    )
+                _ = path.write_text(persisted_body, encoding="utf-8")
+            except OSError:
+                continue
+
+            preview = _truncate_middle(raw_text, 2000) if raw_text else "[Multimodal tool output]"
+            header_lines = ["<persisted-output>", f"Full: {path}"]
+            if image_parts:
+                header_lines.append(f"Images offloaded: {len(image_parts)} ({', '.join(saved_images)})")
+            header_lines.append(f"Preview:\n{preview}\n</persisted-output>")
+            result[i] = result[i].model_copy(update={"content": "\n".join(header_lines)})
     return result
 
 
@@ -243,6 +384,20 @@ UPDATE_SUMMARIZATION_PROMPT_TEMPLATE = (
 SUMMARY_MESSAGE_PREFIX = "[Context summary — earlier conversation compacted]\n\n"
 
 
+def _tool_call_name_and_args(tc: Any) -> tuple[str, Any]:
+    """统一提取工具调用的名称与参数，兼容字典格式（含 OpenAI `function` 包装）与 `ToolCall` 模型实例。"""
+    if isinstance(tc, dict):
+        func = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(tc.get("name") or func.get("name") or "")
+        raw_args = tc.get("args") if tc.get("args") is not None else func.get("arguments", "{}")
+        return name, raw_args
+    name = str(getattr(tc, "name", "") or "")
+    raw_args = getattr(tc, "args", None)
+    if raw_args is None:
+        raw_args = getattr(tc, "arguments", "{}")
+    return name, raw_args
+
+
 def extract_file_operations(
     messages: list[Message], previous_summary: str | None = None
 ) -> tuple[list[str], list[str]]:
@@ -276,8 +431,7 @@ def extract_file_operations(
     for m in messages:
         if m.role == "assistant" and m.metadata and m.metadata.get("tool_calls"):
             for tc in m.metadata["tool_calls"]:
-                name = tc.get("name") or tc.get("function", {}).get("name", "")
-                raw_args = tc.get("args") or tc.get("function", {}).get("arguments", "{}")
+                name, raw_args = _tool_call_name_and_args(tc)
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
                 except (json.JSONDecodeError, TypeError):
@@ -385,7 +539,7 @@ def _serialize_messages(messages: list[Message]) -> str:
             )
 
         if m.role == "assistant" and m.metadata and m.metadata.get("tool_calls"):
-            names = [tc.get("name") or tc.get("function", {}).get("name", "?") for tc in m.metadata["tool_calls"]]
+            names = [_tool_call_name_and_args(tc)[0] or "?" for tc in m.metadata["tool_calls"]]
             lines.append(f"assistant: [tool_calls: {', '.join(names)}] {content}".rstrip())
         elif m.role == "tool":
             lines.append(f"tool: {_truncate_middle(content, 4000)}")
@@ -525,26 +679,47 @@ class ContextManager:
             self._record_view(view, tokens)
             return view
 
+        free_window_fallback: list[Message] | None = None
         # 越过 80% 触发水位，先尝试零 LLM 成本的免费工具输出落盘层
         if self.results_dir:
             candidate = self._apply_free_layers(view)
-            # 只有当免费层确实压缩了内容、且一步压回 60% 目标线以内时，才将其固化为 tool_output 快照返回
-            if candidate != view and estimate_tokens(candidate, self._ratio) <= self.compaction_target:
-                prefix_count = int(bool(messages and messages[0].role == "system")) + int(self._summary is not None)
-                self._commit_compaction(
-                    view=candidate,
-                    tokens_before=tokens,
-                    summarized_count=0,
-                    summary=self._summary,
-                    covered_count=self._covered_count or 0,
-                    retained=candidate[prefix_count:],
-                    source_count=len(messages),
-                    kind="tool_output",
-                )
-                return candidate
+            if candidate != view:
+                candidate_tokens = estimate_tokens(candidate, self._ratio)
+                # 一步压回 60% 目标线以内：直接固化为 tool_output 快照返回
+                if candidate_tokens <= self.compaction_target:
+                    prefix_count = int(bool(messages and messages[0].role == "system")) + int(self._summary is not None)
+                    self._commit_compaction(
+                        view=candidate,
+                        tokens_before=tokens,
+                        summarized_count=0,
+                        summary=self._summary,
+                        covered_count=self._covered_count or 0,
+                        retained=candidate[prefix_count:],
+                        source_count=len(messages),
+                        kind="tool_output",
+                    )
+                    return candidate
+                # 虽高于 60% 目标但已可安全放进窗口内（<= budget 且实质缩短）：保留作摘要失败时的兜底候选
+                if candidate_tokens <= self.budget and candidate_tokens < tokens:
+                    free_window_fallback = candidate
 
         # 免费层不足以达标：委托 LLM 摘要压缩管线（带预算修正重试及事务保护）
-        return await self._do_summarize(messages, current_view=view)
+        summarized_view = await self._do_summarize(messages, current_view=view)
+        if self.pending_compaction is None and free_window_fallback is not None:
+            # 首次或全部摘要尝试失败时，采用已通过窗口校验的免费压缩候选，避免退回超窗原始历史
+            prefix_count = int(bool(messages and messages[0].role == "system")) + int(self._summary is not None)
+            self._commit_compaction(
+                view=free_window_fallback,
+                tokens_before=tokens,
+                summarized_count=0,
+                summary=self._summary,
+                covered_count=self._covered_count or 0,
+                retained=free_window_fallback[prefix_count:],
+                source_count=len(messages),
+                kind="tool_output",
+            )
+            return free_window_fallback
+        return summarized_view
 
     def reset(self) -> None:
         """清空上下文管理器的压缩状态、检查点缓存、错误记录及校准比例。"""
@@ -576,10 +751,12 @@ class ContextManager:
         cut = self._find_cut(messages)
         if cut is None:
             start = 1 if (messages and messages[0].role == "system") else 0
-            if len(messages) <= start:
+            max_cut = _unseen_multimodal_tool_group_start(messages)
+            fallback_cut = max_cut if max_cut is not None else len(messages)
+            if fallback_cut <= start:
                 self._record_view(current_view, estimate_tokens(current_view, self._ratio))
-                return current_view  # 空对话或仅含系统消息，无内容可压缩
-            cut = len(messages)  # 对话较短时强制全量归并：不保留任何尾部，全部压入摘要
+                return current_view  # 空对话或仅有系统消息与未阅图表工具调用组，无历史内容可压缩
+            cut = fallback_cut  # 对话较短时归并全部已阅历史，仍严格保留未阅图表工具调用组
         return await self._summarize_from_cut(
             messages, cut, instructions=instructions, current_view=current_view, incremental=False
         )
@@ -693,6 +870,10 @@ class ContextManager:
         summarize_start = start
         summary_instructions = instructions
         total_usage: dict[str, Any] = {}
+        protected_mm_start = _unseen_multimodal_tool_group_start(messages)
+        # 当存在受保护的未阅多模态图表导致 60% 目标线物理上不可达时，记录最优的“放进窗口内（<= budget）”兜底候选，
+        # 防止退回远超窗口的完整历史导致直接触发超窗失败。
+        window_fallback: tuple[int, str, int, list[Message], list[Message], str | None] | None = None
 
         for attempt in range(MAX_COMPACTION_ATTEMPTS):
             try:
@@ -702,15 +883,22 @@ class ContextManager:
                     previous_summary=previous_summary,
                 )
             except Exception as exc:
+                if window_fallback is not None:
+                    _, summary, cut, retained, view, model = window_fallback
+                    break
                 self.last_compaction_error = f"Summarization failed: {exc}"
-                return current_view
-            if not summary.strip():
-                self.last_compaction_error = "Summarizer returned an empty summary"
                 return current_view
 
             # 累加本轮（含修正重试）所有摘要调用的真实 Token 消耗用于审计
             for key, value in (usage or {}).items():
                 total_usage[key] = total_usage.get(key, 0) + _as_token_count(value)
+
+            if not summary.strip():
+                if window_fallback is not None:
+                    _, summary, cut, retained, view, model = window_fallback
+                    break
+                self.last_compaction_error = "Summarizer returned an empty summary"
+                return current_view
 
             # 尾部必须同步经过免费层（工具输出落盘预览）处理后再参与整体预算验收
             retained = self._apply_free_layers(messages[cut:])
@@ -722,10 +910,21 @@ class ContextManager:
             if tokens_after <= self.compaction_target:
                 break
 
+            if (
+                protected_mm_start is not None
+                and tokens_after <= self.budget
+                and tokens_after < tokens_before
+                and (window_fallback is None or tokens_after < window_fallback[0])
+            ):
+                window_fallback = (tokens_after, summary, cut, retained, view, model)
+
             self.last_compaction_error = (
                 f"Compacted context estimate {tokens_after} exceeds target {self.compaction_target}"
             )
             if attempt + 1 == MAX_COMPACTION_ATTEMPTS:
+                if window_fallback is not None:
+                    _, summary, cut, retained, view, model = window_fallback
+                    break
                 # 达到最大尝试次数仍无法达标，放弃本次提交，原样退回旧视图
                 return current_view
 
@@ -735,9 +934,25 @@ class ContextManager:
             empty_prefix = system_msg + [Message(role="user", content=SUMMARY_MESSAGE_PREFIX)]
             available = self.compaction_target - estimate_tokens(empty_prefix + next_retained, self._ratio)
             if available <= 0:
-                # 系统提示词与最小不可分割尾部本身已超过目标预算，再压缩摘要亦无济于事
-                self.last_compaction_error = "System prompt and minimum safe tail leave no room for a summary"
-                return current_view
+                if protected_mm_start is not None:
+                    # 受保护未阅图表本身占满 60% 目标：若已有可放进窗口的兜底摘要且切点无法再推进，直接采用兜底提交；
+                    # 否则若相对总窗口（budget）仍有空间，则以总窗口剩余预算引导下一轮紧缩摘要字数。
+                    if window_fallback is not None and next_cut == cut:
+                        _, summary, cut, retained, view, model = window_fallback
+                        break
+                    window_available = self.budget - estimate_tokens(empty_prefix + next_retained, self._ratio)
+                    if window_available > 0:
+                        available = window_available
+                    elif window_fallback is not None:
+                        _, summary, cut, retained, view, model = window_fallback
+                        break
+                    else:
+                        self.last_compaction_error = "System prompt and protected unseen images exceed context budget"
+                        return current_view
+                else:
+                    # 系统提示词与最小不可分割尾部本身已超过目标预算，再压缩摘要亦无济于事
+                    self.last_compaction_error = "System prompt and minimum safe tail leave no room for a summary"
+                    return current_view
 
             max_chars = max(1, int(available / (self._ratio if self._ratio is not None else 1 / CHARS_PER_TOKEN)))
             summary_instructions = (
@@ -786,6 +1001,11 @@ class ContextManager:
         if cut == len(messages):
             return None  # 整个对话累计仍未达到保留尾部下限，不满足常规切分压缩条件
 
+        # 硬性保护尚未进入模型请求的含图表多模态工具调用组（不阻断纯文本工具历史压缩）
+        max_cut = _unseen_multimodal_tool_group_start(messages)
+        if max_cut is not None and cut > max_cut:
+            cut = max_cut
+
         # 向前安全对齐到 user 消息之后的位置，保证截断不会撕开任何工具调用链路或助手回合
         while cut > start + 1 and messages[cut - 1].role != "user":
             cut -= 1
@@ -800,16 +1020,21 @@ class ContextManager:
 
         策略：
         - 从原 `cut` 开始逐条向后（更近时间方向）试探剥离尾部消息；
-        - 允许切在任意 `user` 消息的前或后边界，但绝不切入 `assistant(tool_calls) + tool` 调用组内部；
+        - 允许切在任意 `user` 消息的前或后边界，但绝不切入 `assistant(tool_calls) + tool` 调用组内部，
+          且绝不允许越过尚未送入模型的最新工具调用组（包含其后紧跟的 steering 用户消息）；
         - 一旦 `prefix + remaining` 落入 `compaction_target` 目标线以内即立刻停止，尽量多留合法近期上下文；
         - 若即便缩至最后一组依然超标，则返回能保住最小合法安全尾部的 `last_safe_cut`（随后由摘要长度紧缩兜底）。
         """
         remaining_chars = _chars_of(retained)
         prefix_chars = _chars_of(prefix)
         last_safe_cut = cut
+        max_cut = _unseen_multimodal_tool_group_start(messages)
         for offset in range(1, len(retained)):
             remaining_chars -= _chars_of([retained[offset - 1]])
             candidate = cut + offset
+            # 硬性不变量：绝不允许预算修正切点越过尚未送交模型的含图表多模态工具调用组
+            if max_cut is not None and candidate > max_cut:
+                break
             # 仅考虑位于 user 消息前后的断点，且禁止落入工具调用组内部
             if messages[candidate].role != "user" and messages[candidate - 1].role != "user":
                 continue
@@ -905,18 +1130,40 @@ class ContextSessionBridge:
         )
 
 
+# 仅用于前端展示、引用定位高亮与会话恢复的元数据键（不会随模型请求出站，不得计入上下文 Token 预算）
+_DISPLAY_ONLY_METADATA_KEYS = frozenset(
+    {
+        "citations",
+        "invalid_citations",
+        "expired_citations",
+        "unverified_citations",
+    }
+)
+
+
+def _dump_message_for_budget(msg: Message) -> dict[str, Any]:
+    """序列化单条消息用于预算估算：剥离图片 Base64 与纯展示用引用元数据，贴合真实出站模型载荷。"""
+    dumped = msg.model_dump(exclude={"content": {"__all__": {"data"}}})
+    meta = dumped.get("metadata")
+    if isinstance(meta, dict):
+        filtered = {k: v for k, v in meta.items() if k not in _DISPLAY_ONLY_METADATA_KEYS}
+        dumped["metadata"] = filtered or None
+    return dumped
+
+
 def _chars_of(messages: list[Message]) -> int:
     """计算消息列表的序列化等效字符总数（全管线统一的估算基准口径）。
 
     细节说明：
-    - 通过 `json.dumps` 序列化消息完整结构（覆盖角色、正文及 `tool_calls` 参数等 metadata），
-      同时使用 `exclude={"content": {"__all__": {"data"}}}` 显式剔除多模态图片庞大的 Base64 载荷；
+    - 通过 `json.dumps` 序列化消息真实出站结构（覆盖角色、正文及 `tool_calls` 参数等协议 metadata），
+      同时剥离多模态图片庞大的 Base64 载荷与纯前端展示/历史恢复用引用元数据（如 `citations`），
+      避免不发往模型的长证据文本虚增 Token 估算、误触发压缩；
     - 再逐张统计图片块并按 `IMAGE_EQUIVALENT_CHARS`（4800 字符）等效加权叠加，
       既不漏算工具调用参数开销，也不会因图片 Base64 字符暴涨而导致估算失真。
     """
     base_chars = len(
         json.dumps(
-            [m.model_dump(exclude={"content": {"__all__": {"data"}}}) for m in messages],
+            [_dump_message_for_budget(m) for m in messages],
             ensure_ascii=False,
             default=str,
         )

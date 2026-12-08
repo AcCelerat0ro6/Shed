@@ -60,6 +60,13 @@ class Settings(BaseModel):
     )
     project_trust: Literal["ask", "always", "never"] = Field(default="ask", alias="projectTrust")
 
+    # 文献阅读助手模式配置（默认保持 coding 兼容，可通过 settings / CLI / RPC 切换为 research）
+    default_agent_profile: Literal["coding", "research"] = Field(
+        default="coding", alias="defaultAgentProfile"
+    )
+    research_kb_ids: list[str] = Field(default_factory=list, alias="researchKbIds")
+    research_language: str = Field(default="zh-CN", alias="researchLanguage")
+
     model_config = ConfigDict(populate_by_name=True)
 
 

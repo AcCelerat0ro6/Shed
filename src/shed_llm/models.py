@@ -75,6 +75,7 @@ class ImageContent(TypedDict):
     mime_type: Required[Literal["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]]
     data: NotRequired[str]
     asset_path: NotRequired[str]
+    label: NotRequired[str]
     sha256: NotRequired[str]
     width: NotRequired[int]
     height: NotRequired[int]
@@ -121,6 +122,8 @@ class Message(BaseModel):
                         item["data"] = raw_data
                     if asset_path:
                         item["asset_path"] = asset_path
+                    if part.get("label"):
+                        item["label"] = str(part["label"]).strip()
                     if "sha256" in part:
                         item["sha256"] = str(part["sha256"])
                     if "width" in part:

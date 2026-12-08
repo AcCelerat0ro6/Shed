@@ -24,6 +24,7 @@ export interface AppOptions
   workspace?: string;
   model?: string;
   mode?: string;
+  profile?: "coding" | "research";
   continueSession?: boolean;
   resume?: string | boolean;
   sessionName?: string;

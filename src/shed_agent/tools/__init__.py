@@ -18,6 +18,14 @@ from shed_agent.tools.find import make_find_tool
 from shed_agent.tools.grep import make_grep_tool
 from shed_agent.tools.ls import make_ls_tool
 from shed_agent.tools.read import make_read_tool
+from shed_agent.tools.search_papers import (
+    LazySearchPapersRuntime,
+    SearchPapersArgs,
+    SearchPapersConfig,
+    SearchPapersRuntime,
+    create_default_research_runtime,
+    make_search_papers_tool,
+)
 from shed_agent.tools.write import make_write_tool
 
 
@@ -52,4 +60,10 @@ __all__ = [
     "make_grep_tool",
     "make_find_tool",
     "make_ls_tool",
+    "make_search_papers_tool",
+    "create_default_research_runtime",
+    "LazySearchPapersRuntime",
+    "SearchPapersArgs",
+    "SearchPapersConfig",
+    "SearchPapersRuntime",
 ]

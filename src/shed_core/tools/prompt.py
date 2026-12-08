@@ -28,11 +28,14 @@ def format_tools_section(tools: Sequence[Tool]) -> str:
 def format_rules_section(
     tools: Sequence[Tool],
     prompt_guidelines: Sequence[str] | None = None,
+    *,
+    include_default_rules: bool = True,
 ) -> str:
     """构建 <rules> 工具使用准则区块。
 
-    按顺序汇聚条件互斥规则、各已激活工具自带的 prompt_guidelines、外部传入准则及通用基础准则，
-    并执行空白规整与去重。
+    按顺序汇聚条件互斥规则、各已激活工具自带的 prompt_guidelines、外部传入准则及可选通用基础准则，
+    并执行空白规整与去重。当 `include_default_rules=False` 时，跳过编码专属的默认规则，
+    便于非编码模式（如文献阅读助手）按自身场景完全自定义准则。
     """
     rules: list[str] = []
     seen: set[str] = set()
@@ -44,15 +47,16 @@ def format_rules_section(
         seen.add(normalized)
         rules.append(f"- {normalized}")
 
-    tool_names = {t.name for t in tools}
-    has_bash = "bash" in tool_names or "powershell" in tool_names
-    has_grep = "grep" in tool_names
-    has_find = "find" in tool_names
-    has_ls = "ls" in tool_names
+    if include_default_rules:
+        tool_names = {t.name for t in tools}
+        has_bash = "bash" in tool_names or "powershell" in tool_names
+        has_grep = "grep" in tool_names
+        has_find = "find" in tool_names
+        has_ls = "ls" in tool_names
 
-    # 条件互斥规则：仅当缺少专用文件检索工具时，提示使用 Shell 执行文件操作
-    if has_bash and not (has_grep or has_find or has_ls):
-        add_rule("Use bash for file operations like ls, rg, find")
+        # 条件互斥规则：仅当缺少专用文件检索工具时，提示使用 Shell 执行文件操作
+        if has_bash and not (has_grep or has_find or has_ls):
+            add_rule("Use bash for file operations like ls, rg, find")
 
     # 收集已激活工具声明的使用准则
     for t in tools:
@@ -64,10 +68,13 @@ def format_rules_section(
         for guideline in prompt_guidelines:
             add_rule(guideline)
 
-    # 追加通用响应与文件路径展示准则
-    add_rule("Be concise in your responses")
-    add_rule("Show file paths clearly when working with files")
+    if include_default_rules:
+        # 追加编码模式通用响应与文件路径展示准则
+        add_rule("Be concise in your responses")
+        add_rule("Show file paths clearly when working with files")
 
+    if not rules:
+        return "<rules>\n(none)\n</rules>"
     return "<rules>\n" + "\n".join(rules) + "\n</rules>"
 
 
