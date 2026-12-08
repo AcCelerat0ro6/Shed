@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 from collections import defaultdict, deque
 from math import isfinite
 from statistics import median
@@ -16,6 +17,11 @@ from .source_remap import normalize_bbox
 from .text_cleaner import TextBlock, TextLine, sanitize_block_text, union_bbox
 
 logger = logging.getLogger(__name__)
+_BOLD_FONT = re.compile(r"(?:bold|black|heavy|demi|semibold|(?:^|[-+_])medi(?:um)?(?=$|[-+_0-9])|cmbx|cmbsy)", re.I)
+
+
+def _is_bold_span(span: dict) -> bool:
+    return bool(span["flags"] & 16) or bool(_BOLD_FONT.search(span.get("font") or ""))
 
 
 def open_pdf(data: bytes) -> pymupdf.Document:
@@ -260,7 +266,7 @@ def extract_visible_blocks(page: pymupdf.Page, options: PDFParseOptions) -> tupl
                 if span_text.strip():
                     boxes.append(tuple(clipped))
                     sizes.append(span["size"])
-                    bold |= bool(span["flags"] & 16)
+                    bold |= _is_bold_span(span)
                     horizontal = abs(line["dir"][0]) >= abs(line["dir"][1])
                     for char in chars:
                         if char["c"].isspace():

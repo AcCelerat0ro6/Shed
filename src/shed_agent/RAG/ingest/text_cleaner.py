@@ -17,12 +17,17 @@ if TYPE_CHECKING:
 
 _ARTIFACTS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\ud800-\udfff\ufeff\ufffe\uffff]")
 _LINE_WRAP = re.compile(r"([-\u00ad])\n(?=.)")
-_FIGURE_NUMBER = r"^(?:Figure|Fig\.?)[ \t]+(\d+)\b"
+_EN_FIG_ID = r"(?:(?-i:[A-Z])\.)?\d+(?-i:[a-z])?|(?-i:[A-Z])\d+"
+_ZH_FIG_ID = r"(?:(?-i:[A-Z])\.)?\d+"
+_FIGURE_NUMBER = rf"^(?:(?:Figure|Fig\.?)[ \t]+({_EN_FIG_ID})\b|图[ \t]*({_ZH_FIG_ID})(?![0-9A-Za-z]))"
 _FIGURE_REFERENCE = re.compile(_FIGURE_NUMBER, re.I)
 _CAPTION_END = r"(?:\.(?!\d|[ \t]+(?i:in contrast|in comparison|however|conversely|therefore)\b)|[:：|–—-](?!\d)|\Z)"
 _SUBFIGURE = r"\((?:[a-z0-9]|[ivx]{1,4})\)[ \t]*"
+_ZH_PROSE_CONT = r"(?:展示|给出|显示|表明|说明|描述|对比|比较|总结|列出|绘制|呈现|体现|反映|如|中|所|可|为|是|的|与|和|及|在)"
 FIGURE_CAPTION = re.compile(
-    _FIGURE_NUMBER + rf"[ \t]*(?:{_SUBFIGURE}(?=(?-i:[A-Z]))|(?:{_SUBFIGURE})?{_CAPTION_END})", re.I,
+    rf"^(?:(?:Figure|Fig\.?)[ \t]+(?:{_EN_FIG_ID})\b(?:[ \t]*{_SUBFIGURE}(?=(?-i:[A-Z]))|[ \t]*(?:{_SUBFIGURE})?{_CAPTION_END}|[ \t]+(?=(?-i:[A-Z])))"
+    rf"|图[ \t]*(?:{_ZH_FIG_ID})(?![0-9A-Za-z])(?:[ \t]*(?:{_SUBFIGURE})?{_CAPTION_END}|[ \t]+(?!{_ZH_PROSE_CONT})(?=[\u3400-\u9fffA-Z(（])))",
+    re.I,
 )
 _ARXIV_LINE = re.compile(r"^arXiv:\s*\S+", re.I)
 _ARXIV_INLINE = re.compile(r"\s*arXiv:\s*\S+\s*(?:\[[^\]]+\])?[^\n]*", re.I)
@@ -37,27 +42,40 @@ _NUMBER = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?"
 _NUMERIC_VALUE = re.compile(_NUMBER)
 _NUMERIC_ROW = re.compile(rf"(?P<label>[^\d\n]+?)\s+(?P<value>{_NUMBER})")
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
-_TABLE_CAPTION = re.compile(r"^(?:Table\s+|表\s*)\d+\b", re.I)
+_ALNUM_WORD = re.compile(r"[A-Za-z0-9]+")
+_TABLE_CAPTION = re.compile(r"^(?:Table[ \t]+(?:(?-i:[A-Z])\.)?\d+\b|表[ \t]*(?:(?-i:[A-Z])\.)?\d+(?![0-9A-Za-z]))", re.I)
 
-_SECTION_NUMBER = r"\d{1,2}(?:\.\d{1,2}){0,2}|(?-i:[A-Z])\.\d{1,2}(?:\.\d{1,2})?|[IVXLCDM]{1,6}"
+_SECTION_NUMBER = r"\d{1,2}(?:\.\d{1,2}){0,4}|(?-i:[A-Z])\.\d{1,2}(?:\.\d{1,2}){0,3}|[IVXLCDM]{1,6}"
 _SECTION_PREFIX = rf"(?P<number>{_SECTION_NUMBER})(?:[.)][ \t]*|[ \t]+)"
 SECTION_PATTERN = re.compile(
     rf"^(?:{_SECTION_PREFIX})?"
     r"(?P<section>Abstract|Introduction|Related\s+Work|Background|Preliminaries|"
     r"Methods?|Methodology|Approach|Experiments?|Results?|Evaluation|"
-    r"Discussion|Conclusions?|Limitations|References|Bibliography|"
-    r"Appendix|Appendices|Supplementary(?:\s+Materials?)?|"
-    r"摘要|引言|相关工作|背景|方法|实验|结果|讨论|结论|局限|参考文献|附录)"
+    r"Discussion|Conclusions?|Limitations|Acknowledgments?|Acknowledgements?|"
+    r"References|Bibliography|"
+    r"Appendix|Appendices|(?:Supplementary|Supplemental)(?:\s+Materials?)?|"
+    r"摘要|引言|相关工作|背景|方法|实验|结果|讨论|结论|局限|致谢|参考文献|附录)"
     r"(?P<suffix>[ \t]+(?-i:[A-Z0-9])[.)]?)?"
     r"(?:[ \t]*[:：–—-][ \t]*(?P<description>.+)|(?P<appendix_name>[ \t]+.+))?[ \t]*$",
     re.I,
 )
 _NUMBERED_HEADING = re.compile(rf"^{_SECTION_PREFIX}(?=[^\W\d_])", re.I)
+_ROMAN_HEADING = re.compile(
+    r"^(?P<number>(?-i:I{1,3}|IV|VI{0,3}|IX|XI{0,3}))\.[ \t]+(?=[A-Z\u3400-\u9fff])(?!.*,)(?!.*[A-Z]\.[ \t]*[A-Z])"
+)
+_DOTTED_HEADING = re.compile(
+    r"^(?P<number>(?:[1-9]|1\d)(?:\.(?:[1-9]|1\d)){1,3})(?:[.)][ \t]*|[ \t]+)(?=[A-Z\u3400-\u9fff])"
+)
 _LETTERED_HEADING = re.compile(
-    r"^(?P<number>[A-Z](?:\.\d{1,2}){0,2})(?:(?P<mark>[.)])[ \t]*(?=[^\W\d_])|[ \t]+(?=[A-Z\u3400-\u9fff]))"
+    r"^(?P<number>[A-Z](?:\.\d{1,2}){0,3})(?:(?P<mark>[.)])[ \t]*(?=[^\W\d_])|[ \t]+(?=[A-Z\u3400-\u9fff]))"
 )
 _REFERENCES = {"references", "bibliography", "参考文献"}
-_APPENDICES = {"appendix", "appendices", "supplementary", "supplementary material", "supplementary materials", "附录"}
+_APPENDICES = {
+    "appendix", "appendices",
+    "supplementary", "supplementary material", "supplementary materials",
+    "supplemental", "supplemental material", "supplemental materials",
+    "附录",
+}
 
 
 @dataclass(slots=True)
@@ -84,8 +102,8 @@ class TextBlock:
     @property
     def text(self) -> str:
         text = _join_wrapped_words("\n".join(line.text for line in self.lines))
-        if self.heading_level == 1:
-            text = text.replace("\n", " ")
+        if self.heading_level:
+            text = " ".join(part.strip() for part in text.splitlines() if part.strip())
         return f"{'#' * self.heading_level} {text}" if self.heading_level else text
 
     @property
@@ -270,11 +288,27 @@ def is_table_caption(text: str) -> bool:
 
 
 def is_column_prose(text: str) -> bool:
-    return is_body_paragraph_line(text) or (
-        len(text) >= 15 and (
-            text.endswith(("。", "！", "？")) or (len(text.split()) >= 3 and text.endswith((".", "!", "?")))
-        )
+    stripped = text.strip()
+    if is_body_paragraph_line(stripped):
+        return True
+    if len(stripped) >= 35 and len(stripped.split()) >= 6:
+        return True
+    cjk_count = len(_CJK.findall(stripped))
+    if cjk_count and 2 * cjk_count + sum(len(w) for w in _ALNUM_WORD.findall(stripped)) >= 24:
+        return True
+    return len(stripped) >= 15 and (
+        stripped.endswith(("。", "！", "？")) or (len(stripped.split()) >= 3 and stripped.endswith((".", "!", "?")))
     )
+
+
+def is_prose_paragraph(text: str) -> bool:
+    stripped = text.strip()
+    if not any(mark in stripped for mark in ".。!?！？,，;；:："):
+        return False
+    if len(stripped) >= 48 and len(stripped.split()) >= 8:
+        return True
+    cjk_count = len(_CJK.findall(stripped))
+    return bool(cjk_count and 2 * cjk_count + sum(len(w) for w in _ALNUM_WORD.findall(stripped)) >= 24)
 
 
 def is_figure_interior_line(text: str) -> bool:
@@ -467,7 +501,8 @@ def _strip_lines_above_figure_captions(
                 within_drawing or is_in_figure_label_area(above, region.vector_box)
             ):
                 page.figure_labels.setdefault(id(caption), []).append(above)
-            removed.add(id(above))
+            if options.strip_chart_text_debris:
+                removed.add(id(above))
             below = lane.pop()
         if options.strip_chart_text_debris and lane:
             removed.update(_strip_chart_text_debris([*lane, caption], height, lane_bitmaps, caption=caption))
@@ -536,7 +571,7 @@ def clean_pages(pages: list[_ParsedPage], options: PDFParseOptions) -> None:
             key=lambda line: (line.bbox[1], line.bbox[0]),
         )
         lines = _strip_arxiv_and_page_num_lines(visual, page.bounds)
-        if options.strip_chart_text_debris or any(FIGURE_CAPTION.match(line.text) for line in lines):
+        if options.strip_chart_text_debris or options.render_vector_figures:
             lines = _strip_lines_above_figure_captions(lines, page, options)
         page_lines.append(lines)
     without_repeated = _strip_repeating_lines(page_lines) if options.strip_repeating_edges else page_lines
@@ -549,8 +584,22 @@ def clean_pages(pages: list[_ParsedPage], options: PDFParseOptions) -> None:
         page.blocks[:] = [block for block in page.blocks if block.lines]
 
 
-def _short_heading(text: str) -> bool:
-    return len(text) <= 80 and "\n" not in text and not text.endswith(tuple(".。!！?？,，;；:："))
+def _short_heading(text: str, *, max_len: int = 80) -> bool:
+    return len(text) <= max_len and "\n" not in text and not text.endswith(tuple(".。!！?？,，;；:："))
+
+
+def _same_heading_style(first: TextLine, second: TextLine) -> bool:
+    return first.is_bold == second.is_bold and abs(max(first.font_sizes) - max(second.font_sizes)) <= 0.5
+
+
+def _block_heading_text(block: TextBlock) -> str | None:
+    if len(block.lines) == 1:
+        return block.text if _short_heading(block.text) else None
+    if 2 <= len(block.lines) <= 3 and all(_same_heading_style(block.lines[0], line) for line in block.lines[1:]):
+        flat = " ".join(part.strip() for part in block.text.splitlines() if part.strip())
+        if _short_heading(flat, max_len=100):
+            return flat
+    return None
 
 
 def _section_key(match: re.Match[str]) -> str:
@@ -558,7 +607,7 @@ def _section_key(match: re.Match[str]) -> str:
 
 
 def _section_match(text: str, *, strong: bool = False) -> re.Match[str] | None:
-    if not _short_heading(text) or not (match := SECTION_PATTERN.fullmatch(text)):
+    if not _short_heading(text, max_len=100) or not (match := SECTION_PATTERN.fullmatch(text)):
         return None
     appendix = _section_key(match) in _APPENDICES
     if match["suffix"] and not appendix:
@@ -570,12 +619,24 @@ def _section_match(text: str, *, strong: bool = False) -> re.Match[str] | None:
     return match
 
 
-def _visual_level(text: str, height: float, body: float) -> int:
+def _visual_level(text: str, height: float, body: float, *, max_len: int = 80) -> int:
     minimum = 4 if _CJK.search(text) or _NUMBERED_HEADING.match(text) else 8
-    if (len(text) < minimum or not _short_heading(text) or _FIGURE_REFERENCE.match(text)
+    if (len(text) < minimum or not _short_heading(text, max_len=max_len) or _FIGURE_REFERENCE.match(text)
             or is_table_caption(text) or "=" in text or not any(c.isalpha() for c in text)):
         return 0
     return 2 if height >= 1.15 * body else 0
+
+
+def _is_distinct_heading_line(line: TextLine, body: float, detect_headings: bool) -> bool:
+    if not detect_headings:
+        return False
+    if _visual_level(line.text, max(line.font_sizes), body):
+        return True
+    return (
+        line.is_bold and _short_heading(line.text) and len(line.text) >= 4
+        and bool(_NUMBERED_HEADING.match(line.text))
+        and not _FIGURE_REFERENCE.match(line.text) and not is_table_caption(line.text) and "=" not in line.text
+    )
 
 
 def _split_at_headings(blocks: list[TextBlock], body: float, detect_headings: bool) -> list[TextBlock]:
@@ -584,15 +645,41 @@ def _split_at_headings(blocks: list[TextBlock], body: float, detect_headings: bo
     result = []
     for block in blocks:
         groups: list[list[TextLine]] = [[]]
-        for index, line in enumerate(block.lines):
+        index = 0
+        while index < len(block.lines):
+            line = block.lines[index]
             strong = line.is_bold or (detect_headings and bool(_visual_level(line.text, max(line.font_sizes), body)))
             if (index == 0 or strong) and _section_match(line.text, strong=strong):
                 if groups[-1]:
                     groups.append([])
                 groups[-1].append(line)
                 groups.append([])
-            else:
-                groups[-1].append(line)
+                index += 1
+                continue
+            if _is_distinct_heading_line(line, body, detect_headings):
+                end = index + 1
+                while (
+                    end < min(len(block.lines), index + 3)
+                    and _same_heading_style(line, block.lines[end])
+                    and not block.lines[end - 1].text.endswith(tuple(".。!！?？;；:："))
+                ):
+                    end += 1
+                candidate = " ".join(ln.text.strip() for ln in block.lines[index:end] if ln.text.strip())
+                has_contrasting_neighbor = (
+                    (index > 0 and not _same_heading_style(line, block.lines[index - 1]))
+                    or (end < len(block.lines) and not _same_heading_style(line, block.lines[end]))
+                )
+                if has_contrasting_neighbor and _short_heading(candidate, max_len=100) and (
+                    not _FIGURE_REFERENCE.match(candidate) and not is_table_caption(candidate) and "=" not in candidate
+                ):
+                    if groups[-1]:
+                        groups.append([])
+                    groups[-1].extend(block.lines[index:end])
+                    groups.append([])
+                    index = end
+                    continue
+            groups[-1].append(line)
+            index += 1
         for i, group in enumerate(group for group in groups if group):
             result.append(TextBlock(block.index if i == 0 else next_index, group, union_bbox([line.bbox for line in group])))
             if i:
@@ -647,9 +734,12 @@ def format_sections(
     if options.detect_headings:
         for blocks in pages:
             for block in blocks:
-                if len(block.lines) != 1:
+                candidate = _block_heading_text(block)
+                if candidate is None:
                     continue
-                level = _visual_level(block.text, max(block.lines[0].font_sizes), body)
+                max_len = 80 if len(block.lines) == 1 else 100
+                min_line_max = min(max(line.font_sizes) for line in block.lines)
+                level = _visual_level(candidate, min_line_max, body, max_len=max_len)
                 if level:
                     visual[id(block)] = level
         if len(visual) > max(1, int(0.4 * len(heights))):
@@ -659,6 +749,7 @@ def format_sections(
     sections = []
     excluded_section: str | None = None
     appendix_context: str | None = None
+    active_h2_size: float | None = None
     for blocks in pages:
         starts_excluded = excluded_section is not None
         skipped: set[int] = set()
@@ -668,12 +759,23 @@ def format_sections(
                     skipped.add(block.index)
                     title = metadata_title
                 continue
-            text = block.text
+            candidate_text = _block_heading_text(block)
+            text = candidate_text if candidate_text is not None else block.text
             visual_level = visual.get(id(block), 0)
-            match = _section_match(text, strong=block.is_bold or bool(visual_level))
-            numbered = _NUMBERED_HEADING.match(text) if _short_heading(text) and len(text) >= 4 else None
+            match = _section_match(text, strong=block.is_bold or bool(visual_level)) if candidate_text is not None else None
+            valid_heading_text = (
+                candidate_text is not None and len(text) >= 4
+                and not _FIGURE_REFERENCE.match(text) and not is_table_caption(text) and "=" not in text
+                and any(c.isalpha() for c in text)
+            )
+            numbered = _NUMBERED_HEADING.match(text) if valid_heading_text else None
+            structured_numbered = (
+                (_ROMAN_HEADING.match(text) or _DOTTED_HEADING.match(text))
+                if (valid_heading_text and options.detect_headings and len(block.lines) == 1)
+                else None
+            )
             lettered = None
-            if appendix_context and options.detect_headings and _short_heading(text):
+            if appendix_context and options.detect_headings and candidate_text is not None:
                 candidate = _LETTERED_HEADING.match(text)
                 if candidate and (appendix_context == "appendix" or candidate["number"][0] == "A"):
                     numbered_letter = candidate["mark"] or "." in candidate["number"]
@@ -684,11 +786,23 @@ def format_sections(
                 # Bibliography entries can themselves be bold or enlarged.
                 visual_level = 0
                 bold_numbered = False
-            if match or visual_level or bold_numbered or lettered:
-                heading = lettered or match or numbered
+                structured_numbered = None
+            if match or visual_level or bold_numbered or structured_numbered or lettered:
+                heading = lettered or match or numbered or structured_numbered
                 number = (heading["number"] or "") if heading else ""
                 section = _section_key(match) if match else ""
-                level = 2 + number.count(".") if heading else visual_level
+                block_size = max(max(line.font_sizes) for line in block.lines)
+                if heading:
+                    level = min(6, 2 + number.count("."))
+                    if level == 2:
+                        active_h2_size = block_size
+                else:
+                    if active_h2_size is not None and block_size <= active_h2_size * 0.92:
+                        level = 3
+                    else:
+                        level = visual_level
+                        if level == 2:
+                            active_h2_size = block_size
                 appendix = lettered is not None or section in _APPENDICES
                 if section in _REFERENCES:
                     appendix_context = "references"

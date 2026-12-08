@@ -29,11 +29,13 @@ from shed_agent.RAG.ingest.inline_images import has_unresolved_inline_image  # n
 from shed_agent.RAG.ingest.models import SourceBlock  # noqa: E402
 from shed_agent.RAG.ingest.source_remap import _normalized_markdown, remap_blocks_by_lines  # noqa: E402
 from shed_agent.RAG.ingest.text_cleaner import (  # noqa: E402
+    FIGURE_CAPTION,
     TextBlock,
     TextLine,
     _section_match,
     _visual_level,
     figure_region,
+    is_table_caption,
     sanitize_block_text,
 )
 from shed_agent.RAG.knowledge_image_reader import _read_local  # noqa: E402
@@ -1308,3 +1310,237 @@ def test_near_white_text_uses_one_background_and_shared_default_storage(tmp_path
     assert sampled == [0]
     assert (tmp_path / "agent" / "storage" / result.metadata["original_path"]).read_bytes() == data
     assert sha256(_read_local(result.images[0].serving_url.removeprefix("local://"))).hexdigest() == result.images[0].sha256
+
+
+def test_narrow_english_and_mixed_cjk_two_column_pages_do_not_interleave(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=612, height=792)
+        left_1 = "We evaluate our retrieval design across\nmultiple academic suites. Table 1 lists\nkey metrics."
+        left_2 = "Second left paragraph analyzes latency\nunder realistic workloads. Results hold\nin practice."
+        right_1 = "We evaluate the proposed method on three\nstandard benchmarks. Table 2 shows our\nmain results."
+        right_2 = "Further analysis confirms that this gain\nholds across domains. Section 5 gives\nmore details."
+        page.insert_text((54, 90), left_1, fontsize=10)
+        page.insert_text((54, 200), left_2, fontsize=10)
+        page.insert_text((318, 95), right_1, fontsize=10)
+        page.insert_text((318, 205), right_2, fontsize=10)
+        assert max(b[2] for b in page.get_text("blocks") if b[0] < 100) < 300
+        en_result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert _slices(en_result) == [left_1, left_2, right_1, right_2]
+    _assert_coordinates(en_result)
+
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=612, height=792)
+        zh_l1 = "我们在 ImageNet-1K 数据集上训练模型\n并对比了 ResNet-50 与 ViT-B/16"
+        zh_l2 = "实验结果表明 Top-1 准确率提升了 2.4%\n同时推理延迟降低了 18.5%"
+        zh_r1 = "右栏第一段分析了 RRF 融合参数 k 的影响\n当 k=10 时 nDCG@5 达到最高值"
+        zh_r2 = "右栏第二段讨论了 Rerank 阈值降级策略\n有效避免了空结果返回的问题"
+        page.insert_text((54, 90), zh_l1, fontname="china-s", fontsize=10)
+        page.insert_text((54, 180), zh_l2, fontname="china-s", fontsize=10)
+        page.insert_text((318, 95), zh_r1, fontname="china-s", fontsize=10)
+        page.insert_text((318, 185), zh_r2, fontname="china-s", fontsize=10)
+        zh_result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert _slices(zh_result) == [zh_l1, zh_l2, zh_r1, zh_r2]
+    _assert_coordinates(zh_result)
+
+
+def test_cross_column_merged_mupdf_block_splits_by_column_without_false_band_break(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        s1 = "We evaluate multimodal retrieval across benchmarks."
+        s2 = "Our parser keeps exact coordinates for every block."
+        w = max(pymupdf.get_text_length(s1, fontsize=10), pymupdf.get_text_length(s2, fontsize=10))
+        lx, rx = 300 - 5 - w, 305  # 10pt IEEE-style narrow gutter
+        page.insert_text((lx, 100), s1, fontsize=10)
+        page.insert_text((rx, 100), "Right column prose starts at the exact same baseline.", fontsize=10)
+        page.insert_text((lx, 114), s2, fontsize=10)
+        page.insert_text((rx, 114), "Right column second line continues the right side text.", fontsize=10)
+        page.insert_text((lx, 175), "Lower left paragraph stays in the left column before right column.", fontsize=9)
+        raw_blocks = [b for b in page.get_text("rawdict")["blocks"] if b["type"] == 0]
+        assert len(raw_blocks) == 2 and len(raw_blocks[0]["lines"]) == 4
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+
+    assert _slices(result) == [
+        f"{s1}\n{s2}",
+        "Lower left paragraph stays in the left column before right column.",
+        "Right column prose starts at the exact same baseline.\nRight column second line continues the right side text.",
+    ]
+    assert result.source_blocks[0].locator.bbox[2] <= 0.51
+    assert result.source_blocks[2].locator.bbox[0] >= 0.5
+    _assert_coordinates(result)
+
+
+@pytest.mark.parametrize("figure_kind", ["vector", "bitmap"])
+def test_middle_full_width_figure_with_short_left_caption_divides_two_column_bands(tmp_path, figure_kind):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        upper_left = "Upper left paragraph introduces the multimodal retrieval problem.\nSecond line of upper left prose."
+        upper_right = "Upper right paragraph finishes Section 2 before Figure 1.\nSecond line of upper right prose."
+        lower_left = "Lower left paragraph begins Section 3 after the full-width figure.\nSecond line of lower left prose."
+        lower_right = "Lower right paragraph concludes Section 3 at page bottom.\nSecond line of lower right prose."
+        caption = "Figure 1. Overall architecture."
+        page.insert_text((45, 65), upper_left, fontsize=8.5)
+        page.insert_text((320, 68), upper_right, fontsize=8.5)
+        if figure_kind == "vector":
+            for x in (45, 222, 399):
+                page.draw_rect((x, 150, x + 146, 260))
+        else:
+            page.insert_image((45, 150, 545, 260), stream=_raster((70, 110, 150)), keep_proportion=False)
+        page.insert_text((45, 282), caption, fontsize=9)
+        page.insert_text((45, 335), lower_left, fontsize=8.5)
+        page.insert_text((320, 338), lower_right, fontsize=8.5)
+        result = parse_pdf(
+            doc.tobytes(),
+            PDFParseOptions(extract_embedded_images=True, render_vector_figures=True),
+            storage_root=tmp_path,
+        )
+
+    assert len(result.images) == 1
+    parts = ["IMAGE" if s.startswith("![") else s for s in _slices(result)]
+    assert parts == [upper_left, upper_right, "IMAGE", caption, lower_left, lower_right]
+    _assert_coordinates(result)
+
+
+def test_strip_chart_text_debris_false_preserves_diagram_labels_and_vector_crop(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((55, 80), "We illustrate our three-stage pipeline in Figure 1 below.")
+        for x, y, label in [(100, 146, "Encoder"), (320, 200, "Cross-Attention"), (208, 260, "Decoder")]:
+            page.draw_rect((x - 12, y - 23, x + 105, y + 8))
+            page.insert_text((x, y), label)
+        page.insert_text((135, 310), "Figure 1. Architecture of the model.")
+        data = doc.tobytes()
+
+    kept_text = parse_pdf(
+        data, PDFParseOptions(strip_chart_text_debris=False, render_vector_figures=False), storage_root=tmp_path,
+    )
+    for node in ("Encoder", "Cross-Attention", "Decoder"):
+        assert node in kept_text.markdown
+    assert not kept_text.images
+
+    kept_with_crop = parse_pdf(
+        data, PDFParseOptions(strip_chart_text_debris=False, render_vector_figures=True), storage_root=tmp_path,
+    )
+    for node in ("Encoder", "Cross-Attention", "Decoder"):
+        assert node in kept_with_crop.markdown
+    assert len(kept_with_crop.images) == 1
+    _assert_coordinates(kept_with_crop)
+
+
+def test_heading_splitting_multiline_hierarchy_deep_numbers_and_supplemental_filter(tmp_path):
+    assert pdf_backend._is_bold_span({"flags": 0, "font": "ABCDEF+CMBX10"})
+    assert pdf_backend._is_bold_span({"flags": 0, "font": "NimbusRomNo9L-Medi"})
+    assert not pdf_backend._is_bold_span({"flags": 0, "font": "CMR10"})
+
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=820)
+        for idx in range(6):
+            page.insert_text((45, 35 + idx * 14), f"Standard 10pt body text line {idx} for median font calculation.", fontsize=10)
+        # Tightly spaced custom numbered heading merged into paragraph block by MuPDF
+        page.insert_text((45, 145), "2.1 Problem Formulation", fontsize=12, fontname="hebo")
+        page.insert_text((45, 159), "We formalize the document retrieval problem over multimodal chunks.", fontsize=10)
+        # Two-line wrapped subsection heading in narrow column
+        page.insert_text((45, 205), "2.2 Cross-Modal Alignment and\nContrastive Pre-training", fontsize=12, fontname="hebo")
+        page.insert_text((45, 250), "In this subsection we align visual and textual representations.", fontsize=10)
+        # IEEE 10pt non-bold Roman-numeral heading & 10pt dotted subsubsection heading
+        page.insert_text((45, 290), "III. SYSTEM ARCHITECTURE", fontsize=10)
+        page.insert_text((45, 318), "The system consists of an ingestion pipeline and a retriever.", fontsize=10)
+        page.insert_text((45, 348), "3.1.1 Loss Function", fontsize=10)
+        page.insert_text((45, 375), "Contrastive margin loss stabilizes cross-modal alignment.", fontsize=10)
+        # Larger H2 (14pt) followed by smaller unnumbered visual subheading (11.5pt) & 4-level numbered heading
+        page.insert_text((45, 415), "4. Experiments", fontsize=14, fontname="hebo")
+        page.insert_text((45, 450), "Implementation Details", fontsize=11.5, fontname="hebo")
+        page.insert_text((45, 480), "We train all models with AdamW for 50 epochs.", fontsize=10)
+        page.insert_text((45, 515), "4.1.1.1 Learning Rate Schedule", fontsize=11.5, fontname="hebo")
+        page.insert_text((45, 545), "Cosine annealing is used throughout training.", fontsize=10)
+        # American spelling "Supplemental Material"
+        page.insert_text((45, 590), "Supplemental Material", fontsize=14, fontname="hebo")
+        page.insert_text((45, 625), "Extra hyperparameter tables that belong to the appendix.", fontsize=10)
+        data = doc.tobytes()
+
+    result = parse_pdf(data, storage_root=tmp_path)
+    assert "### 2.1 Problem Formulation\n\nWe formalize" in result.markdown
+    assert "### 2.2 Cross-Modal Alignment and Contrastive Pre-training" in result.markdown
+    assert "## III. SYSTEM ARCHITECTURE" in result.markdown
+    assert "#### 3.1.1 Loss Function" in result.markdown
+    assert "## 4. Experiments" in result.markdown
+    assert "### Implementation Details" in result.markdown
+    assert "##### 4.1.1.1 Learning Rate Schedule" in result.markdown
+    assert "Supplemental Material" not in result.markdown and "Extra hyperparameter" not in result.markdown
+    _assert_coordinates(result)
+
+    with_appendix = parse_pdf(data, PDFParseOptions(exclude_appendix=False), storage_root=tmp_path)
+    assert "## Supplemental Material" in with_appendix.markdown
+    assert "Extra hyperparameter tables" in with_appendix.markdown
+
+
+def test_colon_intro_before_caption_and_extended_multilingual_caption_patterns(tmp_path):
+    for valid_caption in (
+        "Figure 1 Overview of our proposed framework.",
+        "Fig. 1 Architecture of the multimodal retriever.",
+        "Figure A.1. Additional qualitative results.",
+        "Figure S1: Supplementary experiment.",
+        "图 1: 多模态文献检索架构",
+        "图 1：多模态文献检索架构",
+        "图 1. 实验结果对比",
+        "图1 模型整体框架",
+    ):
+        assert FIGURE_CAPTION.match(valid_caption), valid_caption
+    for prose_ref in (
+        "图 1 展示了不同深度模型的收敛速度。",
+        "图1给出了实验对比结果。",
+        "图 1 中列出了消融实验指标。",
+    ):
+        assert not FIGURE_CAPTION.match(prose_ref), prose_ref
+    for valid_table in ("Table 1: Main results", "Table A.1: Hyperparameters", "表 1 实验结果", "表1：实验结果", "表1实验结果"):
+        assert is_table_caption(valid_table), valid_table
+    assert not is_table_caption("表示模型在测试集上的准确率。")
+
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500, height=700)
+        page.draw_rect((80, 90, 360, 210))
+        page.insert_text(
+            (50, 228),
+            "Our proposed architecture is summarized below:\nFigure 1 Overview of the multimodal pipeline.",
+            fontsize=10,
+        )
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert len(result.images) == 1
+    assert _slices(result)[0] == "Our proposed architecture is summarized below:"
+    assert _slices(result)[2] == "Figure 1 Overview of the multimodal pipeline."
+    _assert_coordinates(result)
+
+
+def test_lower_band_image_only_right_column_after_left_references_is_excluded(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((45, 70), "Upper left prose line with at least eight words here.", fontsize=8)
+        page.insert_text((320, 70), "Upper right prose line with at least eight words here.", fontsize=8)
+        page.insert_text((100, 140), "5. Conclusion and Future Research Directions Across Multimodal Systems", fontsize=11, fontname="hebo")
+        page.insert_text((45, 190), "Final left column conclusion text.", fontsize=8)
+        page.insert_text((45, 350), "References", fontsize=12, fontname="hebo")
+        page.insert_text((45, 380), "[1] Author A, baseline paper, 2024.", fontsize=8)
+        page.insert_image((320, 220, 450, 340), stream=_raster((40, 90, 160)))
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(extract_embedded_images=True), storage_root=tmp_path)
+    assert not result.images
+    assert "References" not in result.markdown
+    _assert_coordinates(result)
+
+
+def test_ingest_import_is_decoupled_from_heavy_agent_and_llm_sdks():
+    import os
+    import subprocess
+    import sys
+
+    src_root = str(Path(__file__).resolve().parents[2] / "src")
+    existing = os.environ.get("PYTHONPATH", "")
+    env = {**os.environ, "PYTHONPATH": f"{src_root}{os.pathsep}{existing}" if existing else src_root}
+    code = (
+        "import sys; "
+        "import shed_agent.RAG.ingest as ingest; "
+        "assert hasattr(ingest, 'parse_pdf'); "
+        "assert 'shed_llm' not in sys.modules and 'anthropic' not in sys.modules and 'openai' not in sys.modules; "
+        "import shed_agent; "
+        "assert 'ShedAgent' in dir(shed_agent)"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, env=env)
+    assert proc.returncode == 0, proc.stderr

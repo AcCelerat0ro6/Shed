@@ -27,12 +27,14 @@ from .text_cleaner import (
     TextLine,
     classify_column,
     clean_pages,
+    figure_region,
     format_sections,
     has_figure_line_spacing,
     is_chart_debris_line,
     is_column_prose,
     is_figure_interior_line,
     is_in_figure_label_area,
+    is_prose_paragraph,
     is_table_caption,
     merge_orphan_punctuation_lines,
     sanitize_block_text,
@@ -87,7 +89,8 @@ def _classify_page(image_area_ratio: float, text_len: int, options: PDFParseOpti
 
 
 def _order_in_bands(
-    items: list[_LayoutItem], bounds: BBox, options: PDFParseOptions, *, two_columns: bool,
+    items: list[_LayoutItem], bounds: BBox, options: PDFParseOptions, *,
+    two_columns: bool, spanning_tops: dict[int, float] | None = None,
 ) -> list[_LayoutItem]:
     # An uncaptioned image goes immediately before the first block below its bottom.
     def reading_key(item: _LayoutItem) -> tuple[float, bool, float]:
@@ -103,14 +106,29 @@ def _order_in_bands(
     positioned = []
     for item in items:
         column = classify_column(item.bbox, bounds, options)
-        if isinstance(item, TextBlock) and any(
-            item.bbox[0] >= image[0] - 4 and item.bbox[2] <= image[2] + 4
-            and 0 <= image[1] - item.bbox[3] <= 2.5 * item.lines[-1].visual_height
-            for image in full_images
-        ) and (is_table_caption(item.lines[0].text) or FIGURE_CAPTION.match(item.lines[0].text)):
-            column = "full"
-        # Spanning images and their titles divide bands at their top.
-        top = round(item.bbox[1], 1)
+        band_top = item.bbox[1]
+        if isinstance(item, TextBlock):
+            if spanning_tops and item.index in spanning_tops:
+                column = "full"
+                band_top = min(band_top, spanning_tops[item.index])
+            elif is_table_caption(item.lines[0].text) or FIGURE_CAPTION.match(item.lines[0].text):
+                matched_above = [
+                    image for image in full_images
+                    if item.bbox[0] >= image[0] - 4 and item.bbox[2] <= image[2] + 4
+                    and 0 <= image[1] - item.bbox[3] <= 2.5 * item.lines[-1].visual_height
+                ]
+                matched_below = [
+                    image for image in full_images
+                    if item.bbox[0] >= image[0] - 4 and item.bbox[2] <= image[2] + 4
+                    and 0 <= item.bbox[1] - image[3] <= 3.5 * item.lines[0].visual_height
+                ]
+                if matched_above:
+                    column = "full"
+                elif matched_below:
+                    column = "full"
+                    band_top = min(band_top, min(image[1] for image in matched_below))
+        # Spanning images and their titles/captions divide bands at their top.
+        top = round(band_top, 1)
         positioned.append(((top, isinstance(item, TextBlock), item.bbox[0]), column, item))
     bands = []
     current: list[tuple[str, _LayoutItem]] = []
@@ -139,12 +157,70 @@ def _prose_columns(
 ) -> set[str]:
     # A PyMuPDF block can contain both columns when their baselines nearly align.
     columns = set()
+    by_column: dict[str, list[str]] = defaultdict(list)
     for line in block.lines:
         if FIGURE_CAPTION.match(line.text):
             break
-        if is_column_prose(line.text) and not _chart_label(line, clusters):
-            columns.add(classify_column(line.bbox, bounds, options))
+        if _chart_label(line, clusters):
+            continue
+        col = classify_column(line.bbox, bounds, options)
+        if is_column_prose(line.text):
+            columns.add(col)
+        if col in ("left", "right"):
+            by_column[col].append(line.text)
+    for col, texts in by_column.items():
+        if len(texts) >= 2 and is_prose_paragraph(" ".join(texts)):
+            columns.add(col)
     return columns
+
+
+def _split_cross_column_blocks(
+    blocks: list[TextBlock], bounds: BBox, options: PDFParseOptions,
+) -> list[TextBlock]:
+    """Split PyMuPDF blocks that merged left- and right-column lines across the gutter."""
+    next_index = max((block.index for block in blocks), default=0) + 1
+    result: list[TextBlock] = []
+    for block in blocks:
+        tagged = [(classify_column(line.bbox, bounds, options), line) for line in block.lines]
+        sides = {col for col, _ in tagged}
+        if not ({"left", "right"} <= sides):
+            result.append(block)
+            continue
+        emitted = 0
+        run: list[tuple[str, TextLine]] = []
+
+        def flush_run(items: list[tuple[str, TextLine]]) -> None:
+            nonlocal emitted, next_index
+            if not items:
+                return
+            run_sides = {col for col, _ in items}
+            groups = (
+                [[line for col, line in items if col == wanted] for wanted in ("left", "right")]
+                if {"left", "right"} <= run_sides
+                else [[line for _, line in items]]
+            )
+            for lines in groups:
+                if not lines:
+                    continue
+                idx = block.index if emitted == 0 else next_index
+                if emitted > 0:
+                    next_index += 1
+                emitted += 1
+                result.append(TextBlock(idx, lines, union_bbox([ln.bbox for ln in lines]), block.heading_level))
+
+        for col, line in tagged:
+            if col == "full":
+                flush_run(run)
+                run = []
+                idx = block.index if emitted == 0 else next_index
+                if emitted > 0:
+                    next_index += 1
+                emitted += 1
+                result.append(TextBlock(idx, [line], line.bbox, block.heading_level))
+            else:
+                run.append((col, line))
+        flush_run(run)
+    return result
 
 
 def _follows_chart_labels(lines: list[TextLine], caption: TextLine, clusters: tuple[BBox, ...]) -> bool:
@@ -172,7 +248,7 @@ def _split_at_captions(blocks: list[TextBlock], clusters: tuple[BBox, ...]) -> l
             if FIGURE_CAPTION.match(line.text):
                 previous = block.lines[i - 1]
                 if (has_figure_line_spacing(previous, line)
-                        and not previous.text.endswith(tuple(".。!?！？"))
+                        and not previous.text.endswith(tuple(".。!?！？:：;；"))
                         and not _follows_chart_labels(block.lines[start:i], line, clusters)):
                     continue
                 lines = block.lines[start:i]
@@ -186,6 +262,40 @@ def _split_at_captions(blocks: list[TextBlock], clusters: tuple[BBox, ...]) -> l
         else:
             segments.append(block)
     return segments
+
+
+def _spanning_caption_tops(
+    blocks: list[TextBlock], bounds: BBox, two_columns: bool,
+    clusters: tuple[BBox, ...], bitmaps: tuple[BBox, ...], options: PDFParseOptions,
+) -> dict[int, float]:
+    if not two_columns:
+        return {}
+    full_bitmaps = [box for box in bitmaps if classify_column(box, bounds, options) == "full"]
+    tops: dict[int, float] = {}
+    for block in blocks:
+        first = block.lines[0]
+        if FIGURE_CAPTION.match(first.text):
+            region = figure_region(first, blocks, bounds, True, clusters, options)
+            if classify_column(region.window, bounds, options) == "full" and region.vector_box is not None:
+                if classify_column(region.vector_box, bounds, options) == "full":
+                    tops[block.index] = region.vector_box[1]
+                    continue
+            matched_below = [
+                box for box in full_bitmaps
+                if block.bbox[0] >= box[0] - 4 and block.bbox[2] <= box[2] + 4
+                and 0 <= block.bbox[1] - box[3] <= 3.5 * first.visual_height
+            ]
+            if matched_below:
+                tops[block.index] = min(box[1] for box in matched_below)
+        elif is_table_caption(first.text):
+            matched_above = [
+                box for box in full_bitmaps
+                if block.bbox[0] >= box[0] - 4 and block.bbox[2] <= box[2] + 4
+                and 0 <= box[1] - block.bbox[3] <= 2.5 * block.lines[-1].visual_height
+            ]
+            if matched_above:
+                tops[block.index] = block.bbox[1]
+    return tops
 
 
 def _parse_page(page: Page, options: PDFParseOptions) -> _ParsedPage:
@@ -215,9 +325,18 @@ def _parse_page(page: Page, options: PDFParseOptions) -> _ParsedPage:
             for column in _prose_columns(block, parsed.bounds, parsed.drawing_clusters, options)
         }
         parsed.two_columns = {"left", "right"} <= columns
+        if parsed.two_columns:
+            blocks = _split_cross_column_blocks(blocks, parsed.bounds, options)
         ordered = _order_in_bands(blocks, parsed.bounds, options, two_columns=parsed.two_columns)
-        parsed.blocks = _split_at_captions(
+        split_blocks = _split_at_captions(
             merge_orphan_punctuation_lines(ordered, parsed.bounds, options), parsed.drawing_clusters,
+        )
+        spanning_tops = _spanning_caption_tops(
+            split_blocks, parsed.bounds, parsed.two_columns, parsed.drawing_clusters, parsed.bitmap_bounds, options,
+        )
+        parsed.blocks = (
+            _order_in_bands(split_blocks, parsed.bounds, options, two_columns=parsed.two_columns, spanning_tops=spanning_tops)
+            if spanning_tops else split_blocks
         )
         if options.render_vector_figures:
             # Keep pre-cleaning glyph geometry for crop fallback, never for emitted text.
@@ -226,41 +345,57 @@ def _parse_page(page: Page, options: PDFParseOptions) -> _ParsedPage:
 
 
 def _image_in_scope(page: _ParsedPage, options: PDFParseOptions, bbox: BBox) -> bool:
+    from .image_filters import PositionedImage
+
     sections = page.sections
     if not sections.excluded and not sections.starts_excluded:
         return True
     if not page.blocks:
         return not sections.starts_excluded
     column = classify_column(bbox, page.bounds, options) if page.two_columns else "full"
-    lanes = ("left", "right") if page.two_columns and column == "full" else (column,)
-    locations = [(block, classify_column(block.bbox, page.bounds, options)) for block in page.blocks]
-    for lane in lanes:
-        matching = [i for i, (_, side) in enumerate(locations) if lane == "full" or side in (lane, "full")]
-        if not matching:
-            matching = list(range(len(locations)))
-        first = matching[0]
-        excluded = sections.starts_excluded if not first else locations[first - 1][0].index in sections.excluded
-        for i in sorted(matching, key=lambda i: locations[i][0].bbox[1]):
-            block = locations[i][0]
-            if block.bbox[1] <= bbox[1]:
-                excluded = block.index in sections.excluded
-            elif block.bbox[1] < bbox[3] and block.index in sections.excluded:
+    for block in page.blocks:
+        side = classify_column(block.bbox, page.bounds, options) if page.two_columns else "full"
+        if (column == "full" or side in (column, "full")) and bbox[1] < block.bbox[1] < bbox[3]:
+            if block.index in sections.excluded:
                 return False
-        if excluded:
-            return False
-    return True
+    probe = PositionedImage(
+        ExtractedImage(ref_path="", image_bytes=b"", mime_type="image/jpeg", sha256="", page=page.number, bbox=None, image_source_type=""),
+        bbox,
+    )
+    spanning_tops = _spanning_caption_tops(
+        page.blocks, page.bounds, page.two_columns, page.drawing_clusters, page.bitmap_bounds, options,
+    )
+    ordered = _order_in_bands(
+        [*page.blocks, probe], page.bounds, options, two_columns=page.two_columns, spanning_tops=spanning_tops,
+    )
+    pos = ordered.index(probe)
+    if pos == 0:
+        return not sections.starts_excluded
+    preceding = ordered[pos - 1]
+    return isinstance(preceding, TextBlock) and preceding.index not in sections.excluded
 
 
 def _ordered_page_items(page: _ParsedPage, options: PDFParseOptions) -> Iterator[TextBlock | PositionedImage]:
     captions: dict[int, list[PositionedImage]] = defaultdict(list)
     items: list[TextBlock | PositionedImage] = list(page.retained_blocks)
+    spanning_tops = _spanning_caption_tops(
+        page.retained_blocks, page.bounds, page.two_columns, page.drawing_clusters, page.bitmap_bounds, options,
+    )
+    needs_band_reorder = False
     for item in page.images:
         if item.caption_block is None:
             items.append(item)
+            needs_band_reorder = True
         else:
             captions[item.caption_block].append(item)
-    if any(item.caption_block is None for item in page.images):
-        items = _order_in_bands(items, page.bounds, options, two_columns=page.two_columns)
+            if page.two_columns and classify_column(item.bbox, page.bounds, options) == "full":
+                previous = spanning_tops.get(item.caption_block, item.bbox[1])
+                spanning_tops[item.caption_block] = min(previous, item.bbox[1])
+                needs_band_reorder = True
+    if needs_band_reorder:
+        items = _order_in_bands(
+            items, page.bounds, options, two_columns=page.two_columns, spanning_tops=spanning_tops,
+        )
     for item in items:
         if isinstance(item, TextBlock):
             yield from captions.get(item.index, ())
