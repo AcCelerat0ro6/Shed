@@ -101,7 +101,14 @@ from .container import RagContainer, open_rag_container
 from .engine_factory import ElasticsearchStore, open_elasticsearch
 from .store_engine_registry import StoreEngineRegistry
 from .prompts import RagPrompts
-from .settings import ElasticsearchSettings, PostgresSettings, RagSettings
+from .settings import (
+    ElasticsearchSettings,
+    MinerUSettings,
+    PDFParserBackend,
+    PDFParserSettings,
+    PostgresSettings,
+    RagSettings,
+)
 from .chat_pipeline import (
     ChunkImageReader,
     EventManager,
@@ -311,6 +318,9 @@ __all__ = [
     "KnowledgeSearchOptions",
     "MatchType",
     "MigrationDocumentSearch",
+    "MinerUSettings",
+    "PDFParserBackend",
+    "PDFParserSettings",
     "PipelineBuilder",
     "PipelineRequest",
     "PipelineState",

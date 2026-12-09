@@ -43,6 +43,12 @@ from shed_agent.RAG.postgres_search_result_repository import _read_locator  # no
 from shed_agent.RAG.search import SourceLocator  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _select_pymupdf_branch_for_legacy_tests(monkeypatch):
+    """本测试模块专门验证原有本地 PyMuPDF 解析分支，与默认主力 MinerU 分支隔离。"""
+    monkeypatch.setenv("PDF_PARSER_BACKEND", "pymupdf")
+
+
 def _raster(color, *, transparent=False):
     mode = "RGBA" if transparent else "RGB"
     with Image.new(mode, (150, 120), color) as image:
@@ -1544,3 +1550,508 @@ def test_ingest_import_is_decoupled_from_heavy_agent_and_llm_sdks():
     )
     proc = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, env=env)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_stacked_bitmap_layers_use_union_area_without_false_scanned_classification(tmp_path):
+    """同一区域叠加多层位图时按几何并集面积计算覆盖率，避免原生文本页被误判为扫描页。"""
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        # 在约 13% 页面面积的同一位置重复叠放 6 层图像（代数累加 > 0.75，但几何并集约 0.13）
+        layer = _raster((70, 120, 190), transparent=True)
+        for _ in range(6):
+            page.insert_image((55, 70, 540, 200), stream=layer, keep_proportion=False)
+        left_prose = "Left column method prose survives\nstacked diagram layers in PDF."
+        right_prose = "Right column evaluation prose also\nsurvives without scanned fallback."
+        page.insert_text((45, 250), left_prose, fontsize=10)
+        page.insert_text((325, 250), right_prose, fontsize=10)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+
+    assert result.metadata["scanned_page_count"] == 0
+    assert result.metadata["pages"][0]["kind"] == "text"
+    assert result.metadata["pages"][0]["image_area_ratio"] < 0.2
+    assert _slices(result) == [left_prose, right_prose]
+    _assert_coordinates(result)
+
+
+def test_single_column_body_resists_false_two_column_split_from_captions_and_formulas(tmp_path):
+    """单栏正文页含并排小字图注、页眉左右文本及带编号公式时，不应被误切为双栏导致句子颠倒。"""
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((90, 42), "Proceedings of Machine Learning Research vol 247", fontsize=8)
+        page.insert_text((380, 42), "Annual Conference on Learning Theory", fontsize=8)
+        # 顶部并排两个 8.5pt 小字图注块（模拟双子图跨块图注尾巴）
+        page.insert_text((90, 120), "Figure 1: Left subplot summary.\nIn region I the signed triangle test solves the task.", fontsize=8.5)
+        page.insert_text((90, 145), "with high probability under uniform graph sampling.\nThe bound is tight in low dimensions.", fontsize=8.5)
+        page.insert_text((315, 120), "Figure 2: Right subplot summary.\nIn region II the entropy of the model is much lower.", fontsize=8.5)
+        page.insert_text((315, 145), "than that of the baseline random graph distribution.\nNo polynomial test distinguishes them.", fontsize=8.5)
+        # 下方为标准 11pt 单栏全宽正文与带公式右编号的行间公式
+        body_1 = (
+            "Throughout this paper we study high-dimensional geometric graphs and establish tight thresholds "
+            "for testing dependency structures.\n"
+            "Associated to random geometric graphs with latent vectors are a wide range of statistical and "
+            "computational problems across domains.\n"
+            "Our main theorem characterizes the exact regime in which triangle counts remain suboptimal."
+        )
+        page.insert_text((90, 240), body_1, fontsize=11)
+        page.insert_text((175, 340), "H0 : G ~ G(n, p) versus", fontsize=11)
+        page.insert_text((310, 340), "H1 : G ~ RGG(n, d, p). (1)", fontsize=11)
+        body_2 = (
+            "We further prove that cluster expansion recovers the optimal information-theoretic threshold.\n"
+            "All auxiliary lemmas and concentration bounds follow the same notation throughout the analysis."
+        )
+        page.insert_text((90, 385), body_2, fontsize=11)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+
+    text = result.markdown
+    assert text.index("H0 : G ~ G(n, p) versus") < text.index("H1 : G ~ RGG(n, d, p). (1)") < text.index("We further prove")
+    assert text.index("Throughout this paper") < text.index("H0 : G ~ G(n, p) versus")
+    _assert_coordinates(result)
+
+
+def test_two_column_page_with_full_column_diagram_on_left_does_not_interleave(tmp_path):
+    """双栏页左栏为整栏高的架构图标签与图注、右栏为多段正文时，应保持双栏阅读序而不逐行穿插。"""
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        # 左栏：整栏高度的网络层示意图标签 + 底部图注（无普通散文段落）
+        for idx, y in enumerate(range(90, 560, 45)):
+            page.draw_rect((55, y - 14, 250, y + 10))
+            page.insert_text((75, y), f"3x3 conv, {64 * (1 + idx % 4)}", fontsize=8.5)
+        page.insert_text((48, 630), "Figure 3. Example deep residual\nnetwork architecture for ImageNet.", fontsize=9)
+        # 右栏：标准半栏多段正文与子标题（确保每行 x1 < 580 不越界）
+        page.insert_text((315, 90), "Residual Network. Based on the plain\nnetwork above, we insert shortcuts\nacross identical feature dimensions.", fontsize=9.5)
+        page.insert_text((315, 220), "3.4. Implementation", fontsize=12, fontname="hebo")
+        page.insert_text((315, 255), "Our implementation for ImageNet follows\nstandard practice with random cropping\nand horizontal mirroring in training.", fontsize=9.5)
+        page.insert_text((315, 420), "We adopt batch normalization right\nafter each convolution and before\nactivation to stabilize optimization.", fontsize=9.5)
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(strip_chart_text_debris=False), storage_root=tmp_path)
+
+    md = result.markdown
+    # 左栏的 Figure 3 图注必须在右栏所有正文之前输出，右栏内部不被左栏 '3x3 conv' 打断
+    assert md.index("Figure 3. Example deep residual") < md.index("Residual Network.")
+    assert md.index("Residual Network.") < md.index("### 3.4. Implementation") < md.index("We adopt batch normalization")
+    between_right = md[md.index("Residual Network."):md.index("We adopt batch normalization")]
+    assert "3x3 conv" not in between_right
+    _assert_coordinates(result)
+
+
+def test_post_references_sections_inline_numbers_small_caps_and_checklist_exclusion(tmp_path):
+    """验证同基线编号拼接、Small-Caps 标题识别，以及 References 后无编号附录/Checklist 不泄漏。"""
+    with pymupdf.open() as doc:
+        p1 = doc.new_page(width=600, height=800)
+        for idx in range(5):
+            p1.insert_text((60, 80 + idx * 15), f"Standard ten point body sentence number {idx} for baseline estimation.", fontsize=10)
+        # 模拟 ICLR Small-Caps 拆分的同基线 '1' (12pt) + 'INTRODUCTION' (首字母 12pt，其余 9.6pt 连续排字)
+        p1.insert_text((60, 190), "1", fontsize=12)
+        writer = pymupdf.TextWriter(p1.rect)
+        font = pymupdf.Font("helv")
+        writer.append((78, 190), "I", font=font, fontsize=12)
+        writer.append(writer.last_point, "NTRODUCTION", font=font, fontsize=9.6)
+        writer.write_text(p1)
+        p1.insert_text((60, 220), "Main body prose under the small-caps introduction heading.", fontsize=10)
+        # 模拟 ACL 同基线拆分的两个块：'2' + 'Related Work'
+        p1.insert_text((60, 270), "2", fontsize=12, fontname="hebo")
+        p1.insert_text((78, 270), "Related Work", fontsize=12, fontname="hebo")
+        p1.insert_text((60, 300), "Discussion of prior multimodal retrieval systems.", fontsize=10)
+        p1.insert_text((60, 360), "References", fontsize=12, fontname="hebo")
+        p1.insert_text((60, 390), "[1] Vaswani et al., Attention Is All You Need, 2017.", fontsize=9.5)
+
+        # 第 2 页：References 之后的附录出现与正文重名的 'Approach' 及 'NeurIPS Paper Checklist'
+        p2 = doc.new_page(width=600, height=800)
+        p2.insert_text((60, 80), "Approach", fontsize=12, fontname="hebo")
+        p2.insert_text((60, 115), "Extended appendix implementation details that must stay excluded.", fontsize=10)
+        p2.insert_text((60, 200), "NeurIPS Paper Checklist", fontsize=13, fontname="hebo")
+        p2.insert_text((60, 235), "2. Limitations", fontsize=12, fontname="hebo")
+        p2.insert_text((60, 265), "Checklist answer text that must also stay excluded.", fontsize=10)
+        data = doc.tobytes()
+
+    result = parse_pdf(data, storage_root=tmp_path)
+    assert "## 1 INTRODUCTION" in result.markdown
+    assert "## 2 Related Work" in result.markdown
+    assert "References" not in result.markdown
+    assert "Extended appendix implementation" not in result.markdown
+    assert "NeurIPS Paper Checklist" not in result.markdown
+    assert "Checklist answer text" not in result.markdown
+    _assert_coordinates(result)
+
+
+def test_multiline_11pt_title_author_band_hash_escape_and_table_header_guard(tmp_path):
+    """验证 11pt 模板紧凑双行标题合并、双栏首页作者区分带、表格 Method 列头保护与行首 '#' 转义。"""
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        # 11pt 正文下 14.35pt (\Large, ratio ~1.30) 的紧凑双行主标题（松散框轻微重叠）
+        page.insert_text((95, 75), "Striking Gold in Advertising: Standardization and Exploration", fontsize=14.35, fontname="hebo")
+        page.insert_text((225, 90), "of Ad Text Generation", fontsize=14.35, fontname="hebo")
+        # 双栏并排作者块（位于 Abstract 上方）
+        page.insert_text((110, 128), "Alice Smith1   Bob Jones2", fontsize=12, fontname="hebo")
+        page.insert_text((345, 128), "Carol White1   David Brown2", fontsize=12, fontname="hebo")
+        page.insert_text((160, 150), "{alice, carol}@university.edu", fontsize=11)
+        # 左栏 Abstract 与 1. Introduction（含段首粗体引导句与连字符断行）
+        page.insert_text((140, 200), "Abstract", fontsize=12, fontname="hebo")
+        page.insert_text((45, 228), "We study automatic ad text generation across diverse domains.\nOur benchmark covers multiple realistic evaluation protocols.", fontsize=11)
+        page.insert_text((45, 310), "1. Introduction", fontsize=12, fontname="hebo")
+        page.insert_text((45, 340), "Recent progress in language models enables scalable ad copywriting\nacross search and display channels.", fontsize=11)
+        # 右栏：表格列头 'Method' | '# params' | 'Score' 与段首粗体词句子
+        page.insert_text((320, 200), "Method", fontsize=11, fontname="hebo")
+        page.insert_text((395, 200), "# params", fontsize=11, fontname="hebo")
+        page.insert_text((485, 200), "Score", fontsize=11, fontname="hebo")
+        page.insert_text((320, 225), "Baseline 110M 84.2", fontsize=11)
+        page.insert_text((320, 280), "Data.", fontsize=11, fontname="hebo")
+        page.insert_text((352, 280), "During our experiment, besides down-", fontsize=11)
+        page.insert_text((320, 296), "loading public corpora, we audit every split carefully.", fontsize=11)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+
+    assert result.metadata["title"] == "Striking Gold in Advertising: Standardization and Exploration of Ad Text Generation"
+    assert f"# {result.metadata['title']}" in result.markdown
+    # 右侧作者必须在左栏 Abstract 和 1. Introduction 之前输出，且作者名不被误标为 ## 标题
+    assert result.markdown.index("Carol White1") < result.markdown.index("## Abstract") < result.markdown.index("## 1. Introduction")
+    assert "## Alice Smith1" not in result.markdown and "## Carol White1" not in result.markdown
+    # 表格列头 'Method' 不得误标为 '## Method'，'# params' 必须转义为 '\# params'
+    assert "## Method" not in result.markdown
+    assert r"\# params" in result.markdown
+    assert not any(line.startswith("# params") for line in result.markdown.splitlines())
+    _assert_coordinates(result)
+
+
+def test_full_width_three_line_text_table_divides_two_column_bands(tmp_path):
+    """双栏页中的通栏三线原生文本表（table*）应阻断上下双栏串栏，并保持表内按行从左到右顺序。"""
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((45, 70), "Upper left prose paragraph introduces the experimental setup in detail.", fontsize=10)
+        page.insert_text((320, 70), "Upper right prose paragraph concludes Section 3 before the main table.", fontsize=10)
+        # 绘制通栏三线表（toprule / midrule / bottomrule）+ 左对齐短表题
+        page.insert_text((50, 165), "Table 1: Main comparison.", fontsize=10, fontname="hebo")
+        for y in (176, 200, 250):
+            page.draw_line((50, y), (550, y), width=1.0)
+        page.insert_text((60, 192), "Model", fontsize=9.5)
+        page.insert_text((360, 192), "Top-1 Acc", fontsize=9.5)
+        page.insert_text((60, 218), "ResNet-50", fontsize=9.5)
+        page.insert_text((360, 218), "76.15", fontsize=9.5)
+        page.insert_text((60, 238), "ViT-B/16", fontsize=9.5)
+        page.insert_text((360, 238), "77.91", fontsize=9.5)
+        # 表格下方的双栏正文
+        page.insert_text((45, 310), "Lower left prose paragraph analyzes the gains observed in Table 1.", fontsize=10)
+        page.insert_text((320, 310), "Lower right prose paragraph discusses computational trade-offs.", fontsize=10)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+
+    md = result.markdown
+    order = [
+        "Upper left prose",
+        "Upper right prose",
+        "Table 1: Main comparison.",
+        "Model",
+        "Top-1 Acc",
+        "ResNet-50",
+        "76.15",
+        "ViT-B/16",
+        "77.91",
+        "Lower left prose",
+        "Lower right prose",
+    ]
+    positions = [md.index(token) for token in order]
+    assert positions == sorted(positions)
+    assert "ResNet-50 76.15\nViT-B/16 77.91" in md
+    _assert_coordinates(result)
+
+
+def test_large_illustration_keeps_the_visible_caption_below_it(tmp_path):
+    with pymupdf.open() as doc:
+        figure = doc.new_page(width=400, height=500)
+        figure.insert_image((20, 20, 380, 350), stream=_raster((50, 120, 170)), keep_proportion=False)
+        figure.insert_text((25, 375), "Figure 1. Native caption below the large illustration.")
+        scan = doc.new_page(width=400, height=500)
+        scan.insert_image(scan.rect, stream=_raster((160, 90, 40)), keep_proportion=False)
+        scan.insert_text((25, 375), "A hidden OCR layer over the full-page image.", render_mode=3)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert [page["kind"] for page in result.metadata["pages"]] == ["text", "scanned"]
+    assert "Native caption below the large illustration" in result.markdown
+    assert "hidden OCR layer" not in result.markdown
+    _assert_coordinates(result)
+
+
+@pytest.mark.parametrize("exclude_appendix", [False, True])
+@pytest.mark.parametrize("exclude_references", [False, True])
+def test_references_after_appendix_respect_independent_options(tmp_path, exclude_appendix, exclude_references):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((60, 110), "Introduction", fontsize=14)
+        page.insert_text((60, 140), "The introductory paragraph begins the paper.")
+        page.insert_text((60, 270), "Appendix A. Supplementary Experiments", fontsize=14)
+        page.insert_text((60, 300), "The appendix describes additional results.")
+        other = doc.new_page()
+        other.insert_text((60, 120), "References", fontsize=14)
+        citation = "Publication. arXiv preprint arXiv:1607.01097, 2016."
+        other.insert_text((60, 155), citation)
+        options = PDFParseOptions(exclude_appendix=exclude_appendix, exclude_references=exclude_references)
+        result = parse_pdf(doc.tobytes(), options, storage_root=tmp_path)
+    assert ("additional results" in result.markdown) is not exclude_appendix
+    assert (citation in result.markdown) is not exclude_references
+    _assert_coordinates(result)
+
+
+def test_page_number_sequence_removes_overlaid_footer_and_keeps_body_values(tmp_path):
+    with pymupdf.open() as doc:
+        for i, footer in enumerate(("15000", "5001", "5002"), 1):
+            page = doc.new_page(width=420, height=590)
+            page.insert_text((45, 120), f"Experiment {i} uses identifier 5001 in the body.")
+            page.insert_text((203, 557), footer)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert sum("uses identifier 5001" in block for block in _slices(result)) == 3
+    assert not {"15000", "5001", "5002"}.intersection(_slices(result))
+    _assert_coordinates(result)
+
+
+def test_running_header_matching_homepage_title_preserves_only_the_title(tmp_path):
+    title = "A Paper Title Shared with the Running Header"
+    with pymupdf.open() as doc:
+        doc.set_metadata({"title": title})
+        for i in range(5):
+            page = doc.new_page()
+            if i == 0:
+                page.insert_text((100, 105), title, fontsize=19, fontname="hebo")
+            else:
+                page.insert_text((190, 32), title, fontsize=9)
+            page.insert_text((55, 165), f"Distinct text on page {i + 1} follows the heading.")
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert _slices(result)[0] == f"# {title}"
+    assert result.markdown.count(title) == 1
+    assert result.source_blocks[0].locator.bbox[1] > 0.08
+    _assert_coordinates(result)
+
+
+def test_table_captions_separate_equal_width_ruled_tables(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        for i, top in enumerate((100, 235), 1):
+            page.insert_text((50, top - 9), f"Table {i}. Model comparison.", fontsize=10, fontname="hebo")
+            for y in (top, top + 24, top + 82):
+                page.draw_line((50, y), (540, y))
+            for dy, label, value in ((17, "Method", "Score"), (42, f"Model Alpha {i}", "17.1"),
+                                     (64, f"Model Beta {i}", "18.2")):
+                page.insert_text((56, top + dy), label, fontsize=10)
+                page.insert_text((390, top + dy), value, fontsize=10)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert _slices(result) == [
+        "Table 1. Model comparison.", "Method Score\nModel Alpha 1 17.1\nModel Beta 1 18.2",
+        "Table 2. Model comparison.", "Method Score\nModel Alpha 2 17.1\nModel Beta 2 18.2",
+    ]
+    _assert_coordinates(result)
+
+
+def test_native_digit_scripts_survive_pdf_and_markdown_normalization(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((50, 120), "224", fontsize=12)
+        page.insert_text((50 + pymupdf.get_text_length("224", fontsize=12), 115), "2", fontsize=8)
+        page.insert_text((50, 160), "Area 144² and identifier 2242.", fontsize=12)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert _slices(result) == ["224²", "Area 144² and identifier 2242."]
+    _assert_coordinates(result)
+
+
+@pytest.mark.parametrize("fraction_rule", [True, False])
+def test_numbered_display_fraction_uses_geometry_and_one_source_block(tmp_path, fraction_rule):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((60, 99), "A paragraph introducing the equation.")
+        page.insert_text((231, 160), "x =", fontsize=12)
+        page.insert_text((271, 153), "a", fontsize=10)
+        page.insert_text((271, 169), "b", fontsize=10)
+        page.insert_text((528, 160), "(7)", fontsize=12)
+        if fraction_rule:
+            page.draw_line((266, 157), (285, 157), width=0.5)
+        page.insert_text((60, 210), "The next paragraph belongs outside the equation.")
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    if fraction_rule:
+        assert _slices(result) == [
+            "A paragraph introducing the equation.", "$$\nx =\\frac{a}{b} \\tag{7}\n$$",
+            "The next paragraph belongs outside the equation.",
+        ]
+        assert result.source_blocks[1].locator.bbox[2] > 0.88
+    else:
+        assert "$$" not in result.markdown and "(7)" in result.markdown
+    _assert_coordinates(result)
+
+
+@pytest.mark.parametrize(("annotations", "rotation"), [(True, 0), (True, 90), (False, 0)])
+def test_wrapped_visible_link_uses_matching_annotations_and_exact_offsets(tmp_path, annotations, rotation):
+    full_url = "https://example.org/paper"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=500)
+        page.insert_text((65, 120), "Code available at https://example.", fontsize=11)
+        page.insert_text((65, 134), "org/paper. The repository includes the examples.", fontsize=11)
+        if annotations:
+            for rect in ((150, 108, 231, 123), (65, 123, 112, 137)):
+                page.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(rect), "uri": full_url})
+        page.set_rotation(rotation)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert (f"<{full_url}>. The repository" in result.markdown) is annotations
+    assert ("https://example.\norg/paper." in result.markdown) is not annotations
+    _assert_coordinates(result)
+
+
+def test_multiline_table_caption_reaches_rules_without_eating_caption_text(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((50, 62), "Table 1. Validation model scores.", fontsize=10)
+        page.insert_text((50, 74), "The validation split is the same for every model.", fontsize=10)
+        page.insert_text((50, 86), "Scores are expressed as percentages.", fontsize=10)
+        page.insert_text((50, 98), "Each row represents one configuration.", fontsize=10)
+        for y in (122, 144, 208):
+            page.draw_line((50, y), (540, y))
+        for y, label, score in ((136, "Method", "Score"), (160, "Alpha", "17.1"), (179, "Beta", "18.2")):
+            page.insert_text((60, y), label, fontsize=10)
+            page.insert_text((400, y), score, fontsize=10)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert "Each row represents one configuration." in result.markdown
+    assert "Method Score\nAlpha 17.1\nBeta 18.2" in _slices(result)
+    _assert_coordinates(result)
+
+
+@pytest.mark.parametrize("tagged", [True, False])
+def test_display_assignment_recovers_subscript_without_fraction_rule(tmp_path, tagged):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((55, 114), "The following display gives the assigned value in this expression.")
+        page.insert_text((264, 160), "f(x) = y", fontsize=12)
+        x = 264 + pymupdf.get_text_length("f(x) = y", fontsize=12)
+        page.insert_text((x, 163), "2", fontsize=8)
+        if tagged:
+            page.insert_text((528, 160), "(8)", fontsize=12)
+        page.insert_text((55, 210), "The paragraph below the display still belongs in this column.")
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    trailer = r" \tag{8}" if tagged else ""
+    assert f"$$\nf(x) = y_{{2}}{trailer}\n$$" in _slices(result)
+    _assert_coordinates(result)
+
+
+def test_incomplete_or_inline_assignment_does_not_become_display_math(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((264, 150), "f(x)", fontsize=12)
+        page.insert_text((280, 154), "2", fontsize=8)
+        page.insert_text((296, 150), "=", fontsize=12)
+        page.insert_text((250, 210), "g(x) = y", fontsize=12)
+        page.insert_text((293, 214), "2", fontsize=8)
+        page.insert_text((344, 210), "is the value used throughout our analysis.", fontsize=12)
+        page.insert_text((241, 280), "z(x) = x", fontsize=12)
+        page.insert_text((280, 283), "3", fontsize=8)
+        page.insert_text((297, 268), "numerator", fontsize=10)
+        page.insert_text((297, 294), "denominator", fontsize=10)
+        page.insert_text((362, 280), "+ y", fontsize=12)
+        page.insert_text((528, 280), "(9)", fontsize=12)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    assert "$$" not in result.markdown
+    assert "value used throughout our analysis." in result.markdown
+    assert "numerator" in result.markdown and "denominator" in result.markdown
+    _assert_coordinates(result)
+
+
+def test_visible_prose_word_spacing_combines_one_small_gap_and_keeps_compound():
+    text = "This par tial sentence contains a malformedspace boundary."
+    glyphs = []
+    x = 50.0
+    for i, char in enumerate(text):
+        if text[:i].endswith("malformed"):
+            x += 3.7
+        width = 5 if char != " " else (0.3 if text[:i].endswith("par") else 2.8)
+        glyphs.append(({"c": char, "bbox": (x, 90, x + width, 100), "origin": (x, 100)}, 10.0))
+        x += width
+    assert pdf_backend._reflow_word_spaces(text, glyphs) == "This partial sentence contains a malformed space boundary."
+    block = TextBlock(1, [TextLine(s, (0, 0, 80, 10), (10,), False) for s in (
+        "Compare English-", "to-German translation and multi-", "plicative attention.",
+    )], (0, 0, 80, 10))
+    assert block.raw_text == "Compare English-to-German translation and multiplicative attention."
+    title = TextBlock(2, [TextLine(s, (0, 0, 80, 10), (10,), False) for s in (
+        "LARGE LAN-", "GUAGE MODELS",
+    )], (0, 0, 80, 10), heading_level=1)
+    assert title.text == "# LARGE LANGUAGE MODELS"
+
+
+@pytest.mark.parametrize("render_succeeds", [True, False])
+def test_tall_rotated_figure_removes_words_only_when_the_image_covers_them(tmp_path, monkeypatch, render_succeeds):
+    if not render_succeeds:
+        def fail(*args, **kwargs):
+            raise ValueError("simulated crop failure")
+        monkeypatch.setattr(pdf_backend, "render_jpeg", fail)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.draw_rect((100, 105, 460, 580), color=(0.6, 0.6, 0.6))
+        for row, bottom in enumerate((225, 515)):
+            for column in range(9):
+                page.insert_text((120 + column * 38, bottom), f"plotword{row}{column}", rotate=90, fontsize=9)
+        page.insert_text((90, 610), "Figure 1: Two panels with rotated word labels.", fontsize=11)
+        result = parse_pdf(doc.tobytes(), PDFParseOptions(render_vector_figures=True), storage_root=tmp_path)
+    assert bool(result.images) is render_succeeds
+    assert ("plotword00" in result.markdown) is not render_succeeds
+    assert ("plotword18" in result.markdown) is not render_succeeds
+    assert "Figure 1: Two panels with rotated word labels." in result.markdown
+    if render_succeeds:
+        _, top, _, bottom = result.images[0].source_locators[0].bbox
+        assert top < 0.15 and bottom > 0.7
+    _assert_coordinates(result)
+
+
+def test_internal_table_rule_does_not_end_the_grid(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        columns = (61, 168, 256, 350, 445)
+        for x, value in zip(columns, ("Method", "Fold", "Score", "Time", "Size"), strict=True):
+            page.insert_text((x, 86), value, fontsize=10)
+        for rule in (94, 122, 145):
+            page.draw_line((50, rule), (510, rule))
+        for n, y in enumerate((108, 134, 156, 168, 180, 192)):
+            for x, value in zip(columns, (f"Model {n}", "2", f"{30+n}.1", "9", "24M"), strict=True):
+                page.insert_text((x, y), value, fontsize=10)
+        page.insert_text((50, 218), "Table 1: Scores for the validation set.", fontsize=10)
+        page.insert_text((50, 258), "This paragraph discusses the method without belonging to the table.", fontsize=10)
+        result = parse_pdf(doc.tobytes(), storage_root=tmp_path)
+    table = next(block for block in _slices(result) if block.startswith("| Method"))
+    assert "| Model 0 | 2 | 30.1 | 9 | 24M |" in table
+    assert "| Model 5 | 2 | 35.1 | 9 | 24M |" in table
+    assert "Table 1:" not in table and "This paragraph" not in table
+    _assert_coordinates(result)
+
+
+@pytest.mark.parametrize("render", [False, True])
+def test_numbered_cases_stay_together_even_when_their_latex_is_ambiguous(tmp_path, render):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        page.insert_text((55, 112), "The value is given by the following cases.")
+        page.insert_text((160, 164), "f(x) =", fontsize=11)
+        page.insert_text((221, 155), "0", fontsize=11)
+        page.insert_text((248, 155), "if x = 0", fontsize=11)
+        page.insert_text((221, 172), "1", fontsize=11)
+        page.insert_text((248, 172), "otherwise.", fontsize=11)
+        page.insert_text((525, 164), "(3)", fontsize=11)
+        page.insert_text((55, 211), "This paragraph follows the display.")
+        options = PDFParseOptions(render_vector_figures=render)
+        result = parse_pdf(doc.tobytes(), options, storage_root=tmp_path)
+    equation, = [block for block in _slices(result) if "(3)" in block]
+    assert all(phrase in equation for phrase in ("f(x) =", "if x = 0", "otherwise."))
+    assert "paragraph follows" not in equation
+    assert bool(result.images) is render
+    if render:
+        assert result.images[0].image_source_type == "pdf_equation"
+        assert "![Equation (3)](" in equation
+    _assert_coordinates(result)
+
+
+def test_linked_panels_with_long_labels_are_cropped_as_one_figure(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600, height=800)
+        for box in ((67, 95, 293, 329), (306, 95, 529, 188), (306, 201, 529, 339)):
+            page.draw_rect(box, color=(0, 0, 0.4))
+        page.insert_text((77, 234), "This long label explains an input to the flowchart.", fontsize=8)
+        page.insert_text((315, 147), "This long label describes an intermediate step.", fontsize=8)
+        page.insert_text((315, 313), "This long label describes the condition and output.", fontsize=8)
+        page.insert_text((60, 360), "Figure 1: The complete multi-panel flowchart.", fontsize=10)
+        page.insert_text((60, 390), "This paragraph belongs to the body of the paper.", fontsize=10)
+        options = PDFParseOptions(render_vector_figures=True)
+        result = parse_pdf(doc.tobytes(), options, storage_root=tmp_path)
+    image, = result.images
+    left, top, right, bottom = image.source_locators[0].bbox
+    assert left <= 67 / 600 + 1e-4 and right >= 529 / 600 - 1e-4
+    assert top <= 95 / 800 + 1e-4 and 339 / 800 - 1e-4 <= bottom < 350 / 800
+    assert "long label" not in result.markdown
+    assert "complete multi-panel flowchart" in result.markdown
+    assert "belongs to the body" in result.markdown
+    _assert_coordinates(result)

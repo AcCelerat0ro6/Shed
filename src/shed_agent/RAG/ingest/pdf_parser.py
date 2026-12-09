@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import os
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from hashlib import sha256
+from itertools import groupby
 from multiprocessing import get_context
 from pathlib import Path
+import re
+from statistics import median
 from threading import Lock
 from typing import TYPE_CHECKING, TypeVar
 
@@ -30,6 +33,7 @@ from .text_cleaner import (
     figure_region,
     format_sections,
     has_figure_line_spacing,
+    inside_figure,
     is_chart_debris_line,
     is_column_prose,
     is_figure_interior_line,
@@ -49,6 +53,46 @@ if TYPE_CHECKING:
 _LayoutItem = TypeVar("_LayoutItem", bound="TextBlock | PositionedImage")
 _pool_lock = Lock()
 _default_pool: ProcessPoolExecutor | None = None
+_SUBFIG_LABEL = re.compile(r"^\([a-z0-9]\)\s+", re.I)
+_EQ_TAIL_NUM = re.compile(r"\((?:[A-Z]?\d+(?:\.\d+)?|[ivx]{1,4})\)\s*$")
+_METRIC_NUMS = re.compile(r"(?<![A-Za-z0-9.-])[+-]?\d+(?:\.\d+)?%?(?![A-Za-z0-9.])")
+_TABLE_NUMBER = re.compile(r"^[+−-]?\d[\d.,]*\s*[%KMGBkmb†‡§*±()\d⁰¹²³⁴⁵⁶⁷⁸⁹., /-]*$")
+_TABLE_BOUNDARY = re.compile(r"^(?:Table\s+|表\s*)(?:[A-Z]\.)?\d+[a-z]?\s*[.:：]", re.I)
+_FORMULA_OPERATORS = frozenset("=≤≥≠≈∼∈∉⊂⊆←→↔⇒±∑∏∫×")
+
+
+def _rectangles_union_area(boxes: Sequence[BBox]) -> float:
+    """计算轴对齐图像矩形集合的精确几何并集面积，防止多图层叠加重复累加误判扫描页。"""
+    valid = list({
+        (round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2))
+        for x0, y0, x1, y1 in boxes
+        if x1 > x0 and y1 > y0
+    })
+    if not valid:
+        return 0.0
+    if len(valid) == 1:
+        x0, y0, x1, y1 = valid[0]
+        return (x1 - x0) * (y1 - y0)
+    xs = sorted({x for box in valid for x in (box[0], box[2])})
+    total = 0.0
+    for left, right in zip(xs, xs[1:]):
+        width = right - left
+        if width <= 0:
+            continue
+        intervals = sorted((y0, y1) for x0, y0, x1, y1 in valid if x0 <= left and right <= x1)
+        if not intervals:
+            continue
+        cur_y0, cur_y1 = intervals[0]
+        height = 0.0
+        for y0, y1 in intervals[1:]:
+            if y0 <= cur_y1:
+                cur_y1 = max(cur_y1, y1)
+            else:
+                height += cur_y1 - cur_y0
+                cur_y0, cur_y1 = y0, y1
+        height += cur_y1 - cur_y0
+        total += width * height
+    return total
 
 
 def _default_pdf_executor() -> ProcessPoolExecutor:
@@ -71,6 +115,8 @@ class _ParsedPage:
     drawing_clusters: tuple[BBox, ...] = ()
     layout_lines: tuple[TextLine, ...] = ()
     figure_labels: dict[int, list[TextLine]] = field(default_factory=dict)
+    rotated_figures: dict[int, BBox] = field(default_factory=dict)
+    panel_figures: dict[int, tuple[BBox, tuple[BBox, ...]]] = field(default_factory=dict)
     images: list[PositionedImage] = field(default_factory=list)
     sections: PageSections = PageSections()
     two_columns: bool = False
@@ -80,12 +126,36 @@ class _ParsedPage:
         return [block for block in self.blocks if block.index not in self.sections.excluded]
 
 
-def _classify_page(image_area_ratio: float, text_len: int, options: PDFParseOptions) -> str:
-    if options.force_scanned or image_area_ratio >= options.scan_image_area_ratio:
+def _classify_page(
+    image_area_ratio: float, text_len: int, options: PDFParseOptions, *, has_text_outside_images: bool = False,
+) -> str:
+    if options.force_scanned or (image_area_ratio >= options.scan_image_area_ratio and not has_text_outside_images):
         return "scanned"
     if text_len < options.scan_min_chars_per_page and image_area_ratio >= options.low_text_image_ratio:
         return "scanned"
     return "text"
+
+
+def _has_text_outside_images(blocks: list[TextBlock], bitmaps: tuple[BBox, ...]) -> bool:
+    if not bitmaps:
+        return False
+    prose_lines = 0
+    for block in blocks:
+        for line in block.lines:
+            if line.vertical:
+                continue
+            caption = FIGURE_CAPTION.match(line.text)
+            if not caption and not is_column_prose(line.text):
+                continue
+            x0, y0, x1, y1 = line.bbox
+            if any(left < x1 and x0 < right and top < y1 and y0 < bottom for left, top, right, bottom in bitmaps):
+                continue
+            if caption:
+                return True
+            prose_lines += 1
+            if prose_lines >= 2:
+                return True
+    return False
 
 
 def _order_in_bands(
@@ -152,18 +222,44 @@ def _chart_label(line: TextLine, clusters: tuple[BBox, ...]) -> bool:
     return any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in clusters)
 
 
+def _is_formula_or_table_fragment(text: str) -> bool:
+    """识别公式尾巴、子图短标签与多数值表格行，避免在单栏页中被误判为半栏正文散文。"""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if _SUBFIG_LABEL.match(stripped) and len(stripped) < 65:
+        return True
+    op_count = sum(ch in _FORMULA_OPERATORS for ch in stripped)
+    if op_count >= 2:
+        return True
+    if _EQ_TAIL_NUM.search(stripped) and (op_count >= 1 or "· · ·" in stripped or "..." in stripped or len(stripped) < 65):
+        return True
+    nums = _METRIC_NUMS.findall(stripped)
+    if len(nums) >= 3 or ("±" in stripped and len(nums) >= 2):
+        return True
+    return False
+
+
 def _prose_columns(
     block: TextBlock, bounds: BBox, clusters: tuple[BBox, ...], options: PDFParseOptions,
 ) -> set[str]:
-    # A PyMuPDF block can contain both columns when their baselines nearly align.
+    # 若块内自身包含跨越中轴线的全宽散文行，则整块属于通栏段落，其段末短行或公式断片不计为半栏证据
+    tagged = [(classify_column(line.bbox, bounds, options), line) for line in block.lines]
+    if any(
+        col == "full" and not FIGURE_CAPTION.match(line.text) and not is_table_caption(line.text)
+        and not _chart_label(line, clusters) and not _is_formula_or_table_fragment(line.text)
+        and is_column_prose(line.text)
+        for col, line in tagged
+    ):
+        return {"full"}
+
     columns = set()
     by_column: dict[str, list[str]] = defaultdict(list)
-    for line in block.lines:
-        if FIGURE_CAPTION.match(line.text):
+    for col, line in tagged:
+        if FIGURE_CAPTION.match(line.text) or is_table_caption(line.text) or _SUBFIG_LABEL.match(line.text):
             break
-        if _chart_label(line, clusters):
+        if _chart_label(line, clusters) or _is_formula_or_table_fragment(line.text):
             continue
-        col = classify_column(line.bbox, bounds, options)
         if is_column_prose(line.text):
             columns.add(col)
         if col in ("left", "right"):
@@ -174,16 +270,121 @@ def _prose_columns(
     return columns
 
 
+def _detect_two_columns(
+    blocks: list[TextBlock], bounds: BBox, clusters: tuple[BBox, ...],
+    bitmaps: tuple[BBox, ...], options: PDFParseOptions, *, body_size: float | None = None,
+) -> bool:
+    """结合半栏散文分布、全宽段落主导性与对侧图表并排关系，判定当前页是否为双栏版面。"""
+    page_w = bounds[2] - bounds[0]
+    page_area = max(1.0, page_w * (bounds[3] - bounds[1]))
+    side_lines: dict[str, int] = {"left": 0, "right": 0}
+    body_side_lines: dict[str, int] = {"left": 0, "right": 0}
+    side_y_spans: dict[str, list[tuple[float, float]]] = {"left": [], "right": []}
+    multiline_full_lines = 0
+    has_any_full_prose = False
+
+    for block in blocks:
+        if block.is_table:
+            continue
+        cols = _prose_columns(block, bounds, clusters, options)
+        if "full" in cols:
+            full_prose = [
+                ln for ln in block.lines
+                if classify_column(ln.bbox, bounds, options) == "full"
+                and not FIGURE_CAPTION.match(ln.text) and not is_table_caption(ln.text)
+                and not _is_formula_or_table_fragment(ln.text)
+                and is_column_prose(ln.text)
+            ]
+            if full_prose:
+                has_any_full_prose = True
+                if len(full_prose) >= 2 and (block.bbox[2] - block.bbox[0]) >= 0.52 * page_w and is_prose_paragraph(block.raw_text):
+                    multiline_full_lines += len(full_prose)
+            continue
+
+        is_small_caption_font = (
+            body_size is not None
+            and max((ln.main_font_size for ln in block.lines), default=body_size) < 0.92 * body_size
+        )
+        is_true_paragraph = is_prose_paragraph(block.raw_text)
+        if cols == {"left"} or cols == {"right"}:
+            side = next(iter(cols))
+            lane_lines = [ln for ln in block.lines if classify_column(ln.bbox, bounds, options) == side]
+            prose = [ln for ln in lane_lines if not _chart_label(ln, clusters) and not _is_formula_or_table_fragment(ln.text)]
+            count = max(1, len(prose))
+            side_lines[side] += count
+            if not is_small_caption_font and is_true_paragraph:
+                body_side_lines[side] += sum(is_column_prose(ln.text) for ln in prose)
+            side_y_spans[side].extend((ln.bbox[1], ln.bbox[3]) for ln in prose)
+        elif {"left", "right"} <= cols:
+            left_lns = [ln for ln in block.lines if classify_column(ln.bbox, bounds, options) == "left"]
+            right_lns = [ln for ln in block.lines if classify_column(ln.bbox, bounds, options) == "right"]
+            if left_lns and right_lns and max(ln.bbox[2] for ln in left_lns) <= min(ln.bbox[0] for ln in right_lns) + 2.0:
+                side_lines["left"] += len(left_lns)
+                side_lines["right"] += len(right_lns)
+                if not is_small_caption_font and is_true_paragraph:
+                    for side, lines in (("left", left_lns), ("right", right_lns)):
+                        body_side_lines[side] += sum(
+                            is_column_prose(ln.text) and not _is_formula_or_table_fragment(ln.text)
+                            and not _chart_label(ln, clusters) for ln in lines
+                        )
+                side_y_spans["left"].append((min(ln.bbox[1] for ln in left_lns), max(ln.bbox[3] for ln in left_lns)))
+                side_y_spans["right"].append((min(ln.bbox[1] for ln in right_lns), max(ln.bbox[3] for ln in right_lns)))
+
+    # 1. 左右两侧均存在有效半栏散文
+    if side_lines["left"] >= 1 and side_lines["right"] >= 1:
+        if multiline_full_lines == 0:
+            return True
+        # 若同页存在大段通栏主正文，仅统计达到主正文字号的半栏散文，排除单栏页并排小字图注/脚注干扰
+        return (
+            body_side_lines["left"] >= 3
+            and body_side_lines["right"] >= 3
+            and (body_side_lines["left"] + body_side_lines["right"]) >= 0.6 * multiline_full_lines
+        )
+
+    # 2. 单侧有明确多行半栏正文 + 全页零通栏正文 + 对侧有严格居于半栏的并排图表/图注（如 ResNet 第 4 页）
+    if not has_any_full_prose and multiline_full_lines == 0:
+        for prose_side, opp_side in (("right", "left"), ("left", "right")):
+            if side_lines[prose_side] < 4 or not side_y_spans[prose_side]:
+                continue
+            p_top = min(y0 for y0, _ in side_y_spans[prose_side])
+            p_bot = max(y1 for _, y1 in side_y_spans[prose_side])
+            opp_blocks = [
+                b for b in blocks
+                if classify_column(b.bbox, bounds, options) == opp_side
+                and min(p_bot, b.bbox[3]) > max(p_top, b.bbox[1])
+            ]
+            has_opp_caption_or_multi = (
+                len(opp_blocks) >= 3
+                or any(FIGURE_CAPTION.match(b.lines[0].text) or is_table_caption(b.lines[0].text) for b in opp_blocks)
+            )
+            has_opp_visual = any(
+                classify_column(box, bounds, options) == opp_side
+                and ((box[2] - box[0]) * (box[3] - box[1]) / page_area) >= 0.03
+                and min(p_bot, box[3]) > max(p_top, box[1])
+                for box in (*bitmaps, *clusters)
+            )
+            if has_opp_caption_or_multi or has_opp_visual:
+                return True
+    return False
+
+
 def _split_cross_column_blocks(
     blocks: list[TextBlock], bounds: BBox, options: PDFParseOptions,
 ) -> list[TextBlock]:
-    """Split PyMuPDF blocks that merged left- and right-column lines across the gutter."""
+    """拆分被 PyMuPDF 跨栏中缝误合并的左右双栏块，同时保护含全宽主体的段落与水平重叠行。"""
     next_index = max((block.index for block in blocks), default=0) + 1
     result: list[TextBlock] = []
     for block in blocks:
+        if block.is_table:
+            result.append(block)
+            continue
         tagged = [(classify_column(line.bbox, bounds, options), line) for line in block.lines]
         sides = {col for col, _ in tagged}
         if not ({"left", "right"} <= sides):
+            result.append(block)
+            continue
+        # 块内已含全宽散文行时，属于通栏块内部断片，不作左右拆栏
+        if any(col == "full" and is_column_prose(line.text) for col, line in tagged):
             result.append(block)
             continue
         emitted = 0
@@ -194,9 +395,14 @@ def _split_cross_column_blocks(
             if not items:
                 return
             run_sides = {col for col, _ in items}
+            can_split = False
+            if {"left", "right"} <= run_sides:
+                left_max_x1 = max(ln.bbox[2] for col, ln in items if col == "left")
+                right_min_x0 = min(ln.bbox[0] for col, ln in items if col == "right")
+                can_split = left_max_x1 <= right_min_x0 + 2.0
             groups = (
                 [[line for col, line in items if col == wanted] for wanted in ("left", "right")]
-                if {"left", "right"} <= run_sides
+                if can_split
                 else [[line for _, line in items]]
             )
             for lines in groups:
@@ -243,6 +449,9 @@ def _split_at_captions(blocks: list[TextBlock], clusters: tuple[BBox, ...]) -> l
     next_index = max((block.index for block in blocks), default=0) + 1
     segments = []
     for block in blocks:
+        if block.is_table:
+            segments.append(block)
+            continue
         start = 0
         for i, line in enumerate(block.lines[1:], 1):
             if FIGURE_CAPTION.match(line.text):
@@ -264,6 +473,225 @@ def _split_at_captions(blocks: list[TextBlock], clusters: tuple[BBox, ...]) -> l
     return segments
 
 
+def _table_baseline(line: TextLine) -> float:
+    return line.baseline if line.baseline is not None else line.bbox[3] - 0.2 * line.main_font_size
+
+
+def _table_rows(lines: list[TextLine], tolerance: float) -> list[list[TextLine]]:
+    rows: list[list[TextLine]] = []
+    for line in sorted(lines, key=lambda line: (_table_baseline(line), line.bbox[0])):
+        if not rows or _table_baseline(line) - _table_baseline(rows[-1][0]) > tolerance:
+            rows.append([])
+        rows[-1].append(line)
+    return rows
+
+
+def _fits_table_grid(row: list[TextLine], template: list[TextLine], tolerance: float) -> dict[int, list[TextLine]]:
+    matches: dict[int, list[TextLine]] = defaultdict(list)
+    for line in row:
+        def distance(cell: TextLine) -> float:
+            left = abs(line.bbox[0] - cell.bbox[0])
+            right = abs(line.bbox[2] - cell.bbox[2])
+            center = abs(line.bbox[0] + line.bbox[2] - cell.bbox[0] - cell.bbox[2]) / 2
+            return min(left, right, center)
+
+        column = min(range(len(template)), key=lambda i: distance(template[i]))
+        if distance(template[column]) <= tolerance:
+            matches[column].append(line)
+    return matches
+
+
+def _extend_table_rows(
+    rows: list[list[TextLine]], surrounding: list[TextLine], top: float, bottom: float, height: float,
+) -> tuple[list[list[TextLine]], list[TextLine] | None]:
+    """Extend a ruled table past a partial rule using repeated cell positions."""
+    numeric_rows = [
+        row for row in rows if len(row) >= 4 and sum(bool(_TABLE_NUMBER.fullmatch(line.text)) for line in row) >= 2
+    ]
+    if len(numeric_rows) < 2:
+        return rows, None
+    template = sorted(max(numeric_rows, key=len), key=lambda line: line.bbox[0])
+    min_cells = max(4, (3 * len(template) + 3) // 4)
+    before = [line for line in surrounding if (line.bbox[1] + line.bbox[3]) / 2 < top]
+    after = [line for line in surrounding if (line.bbox[1] + line.bbox[3]) / 2 > bottom]
+    before_rows = _table_rows(before, 0.34 * height)
+    after_rows = _table_rows(after, 0.34 * height)
+
+    def extend(edge: float, candidates: list[list[TextLine]], direction: int) -> list[list[TextLine]]:
+        added = []
+        for row in candidates:
+            y = _table_baseline(row[0])
+            if abs(y - edge) > 2.25 * height or any(is_prose_paragraph(line.text) for line in row):
+                break
+            matches = _fits_table_grid(row, template, 0.72 * height)
+            if len(matches) < min_cells or sum(map(len, matches.values())) != len(row):
+                break
+            if direction > 0 and sum(bool(_TABLE_NUMBER.fullmatch(line.text)) for line in row) < 2:
+                break
+            added.append(row)
+            edge = y
+        return added
+
+    above = extend(top, list(reversed(before_rows)), -1)
+    below = extend(bottom, after_rows, 1)
+    if not above and not below:
+        return rows, None
+    return [*reversed(above), *rows, *below], template
+
+
+def _reflow_ruled_tables(blocks: list[TextBlock], bounds: BBox, rules: tuple[BBox, ...]) -> list[TextBlock]:
+    """Rebuild aligned table rows before the text is split into page columns."""
+    if len(rules) < 2 or not blocks:
+        return blocks
+    page_h = bounds[3] - bounds[1]
+    ordered_rules = sorted(rules, key=lambda r: r[1])
+    captions = [line for block in blocks for line in block.lines if is_table_caption(line.text)]
+    boundaries = [line for line in captions if _TABLE_BOUNDARY.match(line.text)]
+    caption_bottoms: dict[int, float] = {}
+    for block in blocks:
+        caption = previous = None
+        for line in block.lines:
+            if is_table_caption(line.text):
+                caption = line
+            elif caption is not None and previous is not None:
+                height = caption.visual_height
+                gap = line.bbox[1] - previous.bbox[3]
+                if (
+                    line.vertical or line.main_font_size < 0.85 * caption.main_font_size
+                    or not -0.3 * height <= gap <= 0.65 * height
+                    or abs(line.bbox[0] - caption.bbox[0]) > 2 * height
+                    or any(previous.bbox[3] <= rule[1] <= line.bbox[1] for rule in ordered_rules)
+                ):
+                    caption = None
+                else:
+                    caption_bottoms[id(caption)] = line.bbox[3]
+            previous = line
+    groups: list[list[BBox]] = [[ordered_rules[0]]]
+    for rule in ordered_rules[1:]:
+        prev = groups[-1][-1]
+        same_span = abs(rule[0] - groups[-1][0][0]) <= 24.0 and abs(rule[2] - groups[-1][0][2]) <= 24.0
+        between_tables = any(
+            prev[3] <= line.bbox[1] and line.bbox[3] <= rule[1]
+            and line.bbox[0] < rule[2] and rule[0] < line.bbox[2]
+            for line in boundaries
+        )
+        if same_span and rule[1] - prev[3] <= 0.45 * page_h and not between_tables:
+            groups[-1].append(rule)
+        else:
+            groups.append([rule])
+
+    tables: list[TextBlock] = []
+    positioned_lines = [line for block in blocks for line in block.lines if not line.vertical]
+    used: set[int] = set()
+    next_index = max(b.index for b in blocks) + 1
+    for grp in groups:
+        if len(grp) < 2:
+            continue
+        x0 = min(r[0] for r in grp)
+        x1 = max(r[2] for r in grp)
+        y_top = grp[0][1]
+        y_bot = grp[-1][3]
+        if y_bot - y_top < 18.0:
+            continue
+        nearby = [
+            line for line in captions if line.bbox[0] < x1 and line.bbox[2] > x0
+            and (0 <= y_top - caption_bottoms.get(id(line), line.bbox[3]) <= 4 * line.visual_height
+                 or 0 <= line.bbox[1] - y_bot <= 11 * line.visual_height)
+        ]
+        if not nearby:
+            continue
+        previous = max(
+            (caption_bottoms.get(id(line), line.bbox[3]) for line in nearby if line.bbox[1] < y_top),
+            default=y_top - 3 * median(line.visual_height for line in nearby),
+        )
+        following = min((line.bbox[1] for line in nearby if line.bbox[1] >= y_bot), default=y_bot)
+        surrounding = [
+            line for line in positioned_lines if id(line) not in used and line.bbox[1] >= previous
+            and line.bbox[3] <= following and line.bbox[0] >= x0 - 7.0 and line.bbox[2] <= x1 + 7.0
+            and not is_table_caption(line.text)
+        ]
+        lines = [
+            line for line in positioned_lines
+            if id(line) not in used and y_top <= (line.bbox[1] + line.bbox[3]) / 2 <= y_bot
+            and line.bbox[0] >= x0 - 7.0 and line.bbox[2] <= x1 + 7.0
+            and not _TABLE_BOUNDARY.match(line.text)
+        ]
+        if not lines:
+            continue
+        height = median(line.visual_height for line in lines)
+        rows = _table_rows(lines, max(1.5, 0.26 * height))
+        # Require repeated alignment between a label and a separated numeric cell.
+        aligned = sum(
+            min(line.bbox[0] for line in row) + 0.22 * (x1 - x0) < max(line.bbox[0] for line in row)
+            and any(any(c.isalpha() for c in line.text) for line in row)
+            and any(_TABLE_NUMBER.fullmatch(line.text) for line in row)
+            for row in rows if len(row) > 1
+        )
+        if aligned < 2:
+            continue
+        rows, template = _extend_table_rows(rows, surrounding, y_top, y_bot, height)
+        lines = [line for row in rows for line in row]
+        box = union_bbox([line.bbox for line in lines])
+        if not any(
+            min(abs(y_top - caption_bottoms.get(id(line), line.bbox[3])),
+                abs(line.bbox[1] - max(y_bot, box[3]))) <= 3.5 * line.visual_height
+            for line in nearby
+        ):
+            continue
+        grid = [_fits_table_grid(row, template, 0.72 * height) for row in rows] if template else []
+        grid_complete = bool(
+            grid and len(grid[0]) == len(template or []) and not any(_TABLE_NUMBER.fullmatch(line.text) for line in rows[0])
+            and all(sum(map(len, cells.values())) == len(row) for cells, row in zip(grid, rows, strict=True))
+        )
+        table_lines = []
+        for i, row in enumerate(rows):
+            row.sort(key=lambda line: line.bbox[0])
+            row_text = " ".join(line.text for line in row)
+            if grid_complete and template:
+                values = [" ".join(line.text for line in grid[i].get(j, ())).replace("|", r"\|") for j in range(len(template))]
+                row_text = "| " + " | ".join(values) + " |"
+                if not i:
+                    row_text += "\n| " + " | ".join("---" for _ in template) + " |"
+            table_lines.append(TextLine(
+                row_text, union_bbox([line.bbox for line in row]),
+                tuple(size for line in row for size in line.font_sizes), False,
+            ))
+        used.update(map(id, lines))
+        tables.append(TextBlock(next_index, table_lines, union_bbox([line.bbox for line in table_lines]), is_table=True))
+        next_index += 1
+    if not tables:
+        return blocks
+    remaining = []
+    for b in blocks:
+        block_index = b.index
+        for retained, run in groupby(b.lines, key=lambda line: id(line) not in used):
+            if retained:
+                lines = list(run)
+                remaining.append(TextBlock(block_index, lines, union_bbox([line.bbox for line in lines])))
+                if block_index == next_index:
+                    next_index += 1
+                block_index = next_index
+    return [*remaining, *tables]
+
+
+def _spanning_table_tops(blocks: list[TextBlock], bounds: BBox, options: PDFParseOptions) -> dict[int, float]:
+    tops = {}
+    for table in blocks:
+        if not table.is_table or classify_column(table.bbox, bounds, options) != "full":
+            continue
+        x0, y_top, x1, y_bot = table.bbox
+        tops[table.index] = y_top
+        for b in blocks:
+            if b.is_table or not is_table_caption(b.lines[0].text):
+                continue
+            h = max(b.lines[0].visual_height, 1.0)
+            above = 0.0 <= y_top - b.bbox[3] <= 3.0 * h
+            below = 0.0 <= b.bbox[1] - y_bot <= 3.5 * h
+            if (above or below) and b.bbox[0] >= x0 - 16.0 and b.bbox[2] <= x1 + 16.0:
+                tops[b.index] = b.bbox[1]
+    return tops
+
+
 def _spanning_caption_tops(
     blocks: list[TextBlock], bounds: BBox, two_columns: bool,
     clusters: tuple[BBox, ...], bitmaps: tuple[BBox, ...], options: PDFParseOptions,
@@ -271,7 +699,7 @@ def _spanning_caption_tops(
     if not two_columns:
         return {}
     full_bitmaps = [box for box in bitmaps if classify_column(box, bounds, options) == "full"]
-    tops: dict[int, float] = {}
+    tops = _spanning_table_tops(blocks, bounds, options)
     for block in blocks:
         first = block.lines[0]
         if FIGURE_CAPTION.match(first.text):
@@ -298,33 +726,63 @@ def _spanning_caption_tops(
     return tops
 
 
+def _first_page_header_tops(page: _ParsedPage) -> dict[int, float]:
+    """将双栏首页主标题下方、首个正文章节上方的并排作者/机构块置于正文双栏带之前。"""
+    if page.number != 1 or not page.two_columns or not page.retained_blocks:
+        return {}
+    title_block = next((b for b in page.retained_blocks if b.heading_level == 1), None)
+    if title_block is None:
+        return {}
+    first_section = next(
+        (b for b in page.retained_blocks if b.heading_level >= 2 and b.bbox[1] >= title_block.bbox[3] - 1.0),
+        None,
+    )
+    if first_section is None:
+        return {}
+    page_h = page.bounds[3] - page.bounds[1]
+    if first_section.bbox[1] > page.bounds[1] + 0.55 * page_h:
+        return {}
+    tops: dict[int, float] = {}
+    for b in page.retained_blocks:
+        if b is title_block or b is first_section or b.heading_level >= 1:
+            continue
+        if title_block.bbox[3] - 1.0 <= b.bbox[1] and b.bbox[3] <= first_section.bbox[1] + 2.0:
+            if not is_prose_paragraph(b.raw_text):
+                tops[b.index] = round(b.bbox[1] / 3.0) * 3.0
+    return tops
+
+
 def _parse_page(page: Page, options: PDFParseOptions) -> _ParsedPage:
     from . import pdf_backend
 
     bounds = pdf_backend.page_bounds(page)
     area = bounds.get_area()
     bitmaps = [pdf_backend.image_bbox(page, info["bbox"]) for info in pdf_backend.image_info(page)]
-    image_area = sum(box.get_area() for box in bitmaps)
+    nonempty_bitmaps = tuple(tuple(box) for box in bitmaps if not box.is_empty)
+    image_area = _rectangles_union_area(nonempty_bitmaps)
     coverage = image_area / area if area else 0.0
     blocks, body_size = [], None
-    if not options.force_scanned and coverage < options.scan_image_area_ratio:
+    if not options.force_scanned:
         blocks, body_size = pdf_backend.extract_visible_blocks(page, options)
-    text_len = len("\n".join(block.text for block in blocks).strip())
-    kind = _classify_page(coverage, text_len, options)
+    text_len = len("\n".join(block.raw_text for block in blocks).strip())
+    kind = _classify_page(
+        coverage, text_len, options,
+        has_text_outside_images=coverage >= options.scan_image_area_ratio and _has_text_outside_images(blocks, nonempty_bitmaps),
+    )
     number = page.number + 1
     parsed = _ParsedPage(number, kind, coverage, tuple(bounds))
     if kind == "text":
         parsed.body_font_size = body_size
-        parsed.bitmap_bounds = tuple(tuple(box) for box in bitmaps if not box.is_empty)
+        parsed.bitmap_bounds = nonempty_bitmaps
         has_caption = any(FIGURE_CAPTION.match(line.text) for block in blocks for line in block.lines)
         if has_caption:
             parsed.drawing_clusters = pdf_backend.drawing_clusters(page)
-        # Captions and chart labels can occupy opposite halves of a single-column page.
-        columns = {
-            column for block in blocks
-            for column in _prose_columns(block, parsed.bounds, parsed.drawing_clusters, options)
-        }
-        parsed.two_columns = {"left", "right"} <= columns
+        if any(is_table_caption(line.text) for block in blocks for line in block.lines):
+            blocks = _reflow_ruled_tables(blocks, parsed.bounds, pdf_backend.spanning_rules(page, parsed.bounds, options))
+        parsed.two_columns = _detect_two_columns(
+            blocks, parsed.bounds, parsed.drawing_clusters, parsed.bitmap_bounds, options,
+            body_size=body_size,
+        )
         if parsed.two_columns:
             blocks = _split_cross_column_blocks(blocks, parsed.bounds, options)
         ordered = _order_in_bands(blocks, parsed.bounds, options, two_columns=parsed.two_columns)
@@ -365,6 +823,7 @@ def _image_in_scope(page: _ParsedPage, options: PDFParseOptions, bbox: BBox) -> 
     spanning_tops = _spanning_caption_tops(
         page.blocks, page.bounds, page.two_columns, page.drawing_clusters, page.bitmap_bounds, options,
     )
+    spanning_tops.update(_first_page_header_tops(page))
     ordered = _order_in_bands(
         [*page.blocks, probe], page.bounds, options, two_columns=page.two_columns, spanning_tops=spanning_tops,
     )
@@ -377,35 +836,46 @@ def _image_in_scope(page: _ParsedPage, options: PDFParseOptions, bbox: BBox) -> 
 
 def _ordered_page_items(page: _ParsedPage, options: PDFParseOptions) -> Iterator[TextBlock | PositionedImage]:
     captions: dict[int, list[PositionedImage]] = defaultdict(list)
-    items: list[TextBlock | PositionedImage] = list(page.retained_blocks)
+    uncaptioned: list[PositionedImage] = []
+    blocks = page.retained_blocks
     spanning_tops = _spanning_caption_tops(
-        page.retained_blocks, page.bounds, page.two_columns, page.drawing_clusters, page.bitmap_bounds, options,
+        blocks, page.bounds, page.two_columns, page.drawing_clusters, page.bitmap_bounds, options,
     )
-    needs_band_reorder = False
+    header_tops = _first_page_header_tops(page)
+    spanning_tops.update(header_tops)
+    if header_tops:
+        blocks = _order_in_bands(blocks, page.bounds, options, two_columns=page.two_columns, spanning_tops=spanning_tops)
     for item in page.images:
         if item.caption_block is None:
-            items.append(item)
-            needs_band_reorder = True
+            uncaptioned.append(item)
         else:
             captions[item.caption_block].append(item)
-            if page.two_columns and classify_column(item.bbox, page.bounds, options) == "full":
-                previous = spanning_tops.get(item.caption_block, item.bbox[1])
-                spanning_tops[item.caption_block] = min(previous, item.bbox[1])
-                needs_band_reorder = True
-    if needs_band_reorder:
+    before_block: dict[int, list[PositionedImage]] = defaultdict(list)
+    trailing: list[PositionedImage] = []
+    if uncaptioned:
         items = _order_in_bands(
-            items, page.bounds, options, two_columns=page.two_columns, spanning_tops=spanning_tops,
+            [*blocks, *uncaptioned], page.bounds, options, two_columns=page.two_columns, spanning_tops=spanning_tops,
         )
-    for item in items:
-        if isinstance(item, TextBlock):
-            yield from captions.get(item.index, ())
-        yield item
+        # Use image geometry to find insertion slots while preserving the established text order.
+        for item in items:
+            if isinstance(item, TextBlock):
+                before_block[item.index] = trailing
+                trailing = []
+            else:
+                trailing.append(item)
+    for block in blocks:
+        yield from before_block.get(block.index, ())
+        yield from captions.get(block.index, ())
+        yield block
+    yield from trailing
 
 
 def _assemble_markdown(
     doc: Document, pages: list[_ParsedPage], file_hash: str, options: PDFParseOptions,
 ) -> tuple[str, tuple[SourceBlock, ...], list[tuple[int, ExtractedImage]]]:
-    from .pdf_backend import displayed_bbox, render_jpeg
+    from .pdf_backend import annotated_web_links, displayed_bbox, render_jpeg
+    from .pdf_links import restore_wrapped_web_links
+    from .pdf_math import rebuild_display_equations
 
     entries: list[str] = []
     blocks: list[SourceBlock] = []
@@ -420,10 +890,11 @@ def _assemble_markdown(
         entries.append(text)
         offset += len(text)
 
-    def append_image(image: ExtractedImage) -> None:
+    def append_image(image: ExtractedImage, *, body: str = "") -> None:
         name = image.ref_path.rsplit("/", 1)[-1]
-        prefix = f"![{name}]("
-        append(prefix + image.ref_path + ")", SourceLocator(
+        alt = image.caption_hint if image.image_source_type == "pdf_equation" else name
+        prefix = f"![{alt}]("
+        append(prefix + image.ref_path + ")" + (f"\n\n{body}" if body else ""), SourceLocator(
             type="pdf", page=image.page, bbox=image.bbox, mapping="exact", source_hash=file_hash,
             source_id=f"pdf:{image.page}:{name}" if image.bbox is not None else "",
         ))
@@ -439,28 +910,66 @@ def _assemble_markdown(
                     sha256=sha256(jpeg).hexdigest(), page=page.number, bbox=None, image_source_type="scanned_pdf",
                 ))
             continue
-        for block in _ordered_page_items(page, options):
+        ordered = list(_ordered_page_items(page, options))
+        if (page.rotated_figures or page.panel_figures) and options.strip_chart_text_debris:
+            rendered = {item.bbox for item in page.images if item.image.image_source_type == "pdf_vector_figure"}
+            figures = rendered.intersection(page.rotated_figures.values())
+            panels = [panel for box, panels in page.panel_figures.values() if box in rendered for panel in panels]
+            if figures or panels:
+                kept: list[TextBlock | PositionedImage] = []
+                for item in ordered:
+                    if isinstance(item, TextBlock) and not item.is_table and not item.heading_level:
+                        lines = [
+                            line for line in item.lines
+                            if not (line.vertical and any(inside_figure(line.bbox, figure) for figure in figures))
+                            and not any(inside_figure(line.bbox, panel) for panel in panels)
+                        ]
+                        if len(lines) == len(item.lines):
+                            kept.append(item)
+                        elif lines:
+                            kept.append(replace(item, lines=lines, bbox=union_bbox([line.bbox for line in lines])))
+                    else:
+                        kept.append(item)
+                ordered = kept
+        math_blocks = rebuild_display_equations(
+            pdf_page, [block for block in ordered if isinstance(block, TextBlock)], page.bounds, two_columns=page.two_columns,
+            figure_boxes=tuple(image.bbox for image in page.images),
+        )
+        links = annotated_web_links(pdf_page)
+        for block in ordered:
             if not isinstance(block, TextBlock):
                 append_image(block.image)
                 continue
-            append(block.text, SourceLocator(
+            block = math_blocks.get(block.index, block)
+            if block is None:
+                continue
+            if block.equation_number is not None and options.render_vector_figures:
+                try:
+                    jpeg = render_jpeg(pdf_page, options, block.bbox)
+                except Exception:
+                    jpeg = None
+                if jpeg:
+                    append_image(ExtractedImage(
+                        ref_path=f"images/p{page.number}_eq{block.index}.jpg", image_bytes=jpeg,
+                        mime_type="image/jpeg", sha256=sha256(jpeg).hexdigest(), page=page.number,
+                        bbox=displayed_bbox(pdf_page, block.bbox), image_source_type="pdf_equation",
+                        caption_hint=f"Equation ({block.equation_number})",
+                    ), body=block.text)
+                    continue
+            append(restore_wrapped_web_links(block, links), SourceLocator(
                 type="pdf", page=page.number, bbox=displayed_bbox(pdf_page, block.bbox), mapping="exact",
                 source_id=f"pdf:{page.number}:{block.index}", source_hash=file_hash,
             ))
     return "\n\n".join(entries), tuple(blocks), image_refs
 
 
-def parse_pdf(
+def parse_pdf_pymupdf(
     source: PDFInput, options: PDFParseOptions | None = None, *,
     file_hash: str | None = None, storage_root: str | Path | None = None,
 ) -> PreparedPDFDocument:
-    """Prepare a PDF path, bytes or binary stream. Use a worker process for concurrent calls.
-
-    Set LOCAL_STORAGE_BASE_DIR for both the parser and the retrieval image reader.
-    storage_root can override it for callers managing a separate local store.
-    """
+    """使用原有本地 PyMuPDF 引擎解析 PDF（作为分支开关保留）。"""
     from . import pdf_backend
-    from .image_filters import extract_embedded_images, extract_vector_figures
+    from .image_filters import anchor_embedded_images, extract_embedded_images, extract_vector_figures
 
     options = options or PDFParseOptions()
     data = read_pdf_input(source)
@@ -472,8 +981,8 @@ def parse_pdf(
         # Pass 1: classify pages and determine which sections survive cleanup.
         pages = [_parse_page(page, options) for page in doc]
         text_pages = [page for page in pages if page.kind == "text"]
-        clean_pages(text_pages, options)
         metadata_title = sanitize_block_text((doc.metadata or {}).get("title") or "", normalize_nfkc=options.normalize_nfkc).strip()
+        clean_pages(text_pages, options, metadata_title)
         title, sections = format_sections([page.blocks for page in pages], options, metadata_title, pages[0].bounds)
         for page, page_sections in zip(pages, sections, strict=True):
             page.sections = page_sections
@@ -487,12 +996,13 @@ def parse_pdf(
         for page in text_pages:
             if page.number not in scopes:
                 continue
-            page.images = embedded.get(page.number, [])
+            page.images = anchor_embedded_images(embedded.get(page.number, []), page.retained_blocks)
             if options.render_vector_figures:
                 page.images.extend(extract_vector_figures(
                     doc[page.number - 1], page.retained_blocks, page.layout_lines, page.images, options,
                     clusters=page.drawing_clusters, labels=page.figure_labels,
-                    two_columns=page.two_columns, in_scope=scopes[page.number],
+                    two_columns=page.two_columns, in_scope=scopes[page.number], rotated_figures=page.rotated_figures,
+                    panel_figures=page.panel_figures,
                 ))
 
         # Pass 3: assemble normalized Markdown and its source ranges together.
@@ -522,24 +1032,51 @@ def parse_pdf(
         return PreparedPDFDocument(
             markdown=markdown, source_blocks=source_blocks, images=tuple(images), file_hash=digest,
             metadata={
+                "parser": "pymupdf",
                 "title": title, "page_count": len(pages), "scanned_page_count": len(pages) - len(text_pages),
                 "text_page_count": len(text_pages), "original_path": original_path,
                 "embedded_image_count": sum(image.image_source_type == "pdf_embedded" for image in images),
                 "vector_figure_count": sum(image.image_source_type == "pdf_vector_figure" for image in images),
+                "equation_image_count": sum(image.image_source_type == "pdf_equation" for image in images),
                 "pages": tuple({"page": p.number, "kind": p.kind, "image_area_ratio": p.image_area_ratio,
                                 "body_font_size": p.body_font_size} for p in pages),
             },
         )
 
 
+def parse_pdf(
+    source: PDFInput, options: PDFParseOptions | None = None, *,
+    file_hash: str | None = None, storage_root: str | Path | None = None,
+) -> PreparedPDFDocument:
+    """解析 PDF（路径、字节或二进制流），默认使用 MinerU 主力后端，可通过分支开关切回 PyMuPDF。
+
+    后端选择优先级：`options.parser` > 环境变量 / `.env` 中的 `PDF_PARSER_BACKEND` > 默认 `"mineru"`。
+    Set LOCAL_STORAGE_BASE_DIR for both the parser and the retrieval image reader.
+    storage_root can override it for callers managing a separate local store.
+    """
+    from .mineru_parser import parse_pdf_mineru, resolve_parser_backend
+
+    resolved_options = options or PDFParseOptions()
+    backend = resolve_parser_backend(resolved_options)
+    if backend == "mineru":
+        return parse_pdf_mineru(source, resolved_options, file_hash=file_hash, storage_root=storage_root)
+    return parse_pdf_pymupdf(source, resolved_options, file_hash=file_hash, storage_root=storage_root)
+
+
 async def parse_pdf_async(
     source: PDFInput, options: PDFParseOptions | None = None, *, executor: ProcessPoolExecutor | None = None,
     file_hash: str | None = None, storage_root: str | Path | None = None,
 ) -> PreparedPDFDocument:
-    """Isolate MuPDF in a shared bounded process pool or a caller-owned pool."""
+    """异步解析 PDF：MinerU 分支走原生异步 HTTP，PyMuPDF 分支在进程池中隔离 MuPDF。"""
+    from .mineru_parser import parse_pdf_mineru_async, resolve_parser_backend
+
     if executor is not None and not isinstance(executor, ProcessPoolExecutor):
         raise TypeError("PDF parsing requires a ProcessPoolExecutor")
+    resolved_options = options or PDFParseOptions()
+    backend = resolve_parser_backend(resolved_options)
+    if backend == "mineru":
+        return await parse_pdf_mineru_async(source, resolved_options, file_hash=file_hash, storage_root=storage_root)
     if not isinstance(source, (str, Path, bytes)):
         source = await asyncio.to_thread(read_pdf_input, source)
-    parse = partial(parse_pdf, source, options, file_hash=file_hash, storage_root=storage_root)
+    parse = partial(parse_pdf_pymupdf, source, resolved_options, file_hash=file_hash, storage_root=storage_root)
     return await asyncio.get_running_loop().run_in_executor(executor if executor is not None else _default_pdf_executor(), parse)

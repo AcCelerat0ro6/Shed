@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 _ARTIFACTS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\ud800-\udfff\ufeff\ufffe\uffff]")
 _LINE_WRAP = re.compile(r"([-\u00ad])\n(?=.)")
+_COMPOUND_CONTINUATION = re.compile(r"[^\W\d_]+-[^\W\d_]", re.UNICODE)
 _EN_FIG_ID = r"(?:(?-i:[A-Z])\.)?\d+(?-i:[a-z])?|(?-i:[A-Z])\d+"
 _ZH_FIG_ID = r"(?:(?-i:[A-Z])\.)?\d+"
 _FIGURE_NUMBER = rf"^(?:(?:Figure|Fig\.?)[ \t]+({_EN_FIG_ID})\b|图[ \t]*({_ZH_FIG_ID})(?![0-9A-Za-z]))"
@@ -30,8 +31,13 @@ FIGURE_CAPTION = re.compile(
     re.I,
 )
 _ARXIV_LINE = re.compile(r"^arXiv:\s*\S+", re.I)
-_ARXIV_INLINE = re.compile(r"\s*arXiv:\s*\S+\s*(?:\[[^\]]+\])?[^\n]*", re.I)
+_ARXIV_ID = r"arXiv:\s*(?:\d{4}\.\d{4,5}|[a-z.-]+/\d{7})(?:v\d+)?"
+_ARXIV_STAMP = re.compile(rf"{_ARXIV_ID}\s+\[[^\]]+\](?:\s+\d{{1,2}}\s+[A-Za-z]{{3}}\s+\d{{4}})?\Z", re.I)
+_ARXIV_ID_ONLY = re.compile(_ARXIV_ID + r"\Z", re.I)
 _PAGE_NUMBER = re.compile(r"\d{1,3}\Z")
+_FOOTER_NUMBER = re.compile(r"(\d{1,6})(?:\s*/\s*\d{1,4})?\Z")
+_WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*", re.UNICODE)
+_PROSE_LEAD = re.compile(r"^In (?:this|our) (?:work|paper|study|article)\b", re.I)
 _PAGE_CONTEXT = re.compile(r"(?:\bpage\b|\bp\.\s*\d+\b|\b\d+\s*(?:of|/)\s*\d+\b)", re.I)
 _PAGE_LABEL = re.compile(r"(?:page\s+|p\.\s*)\d+(?:\s*(?:of|/)\s*\d+)?", re.I)
 _CHART_DEBRIS = re.compile(r"^(?:[\d\s.]+|\d{1,2}|\d+-layer|iter\.\s*\(1e4\)|(?:training|test)\s+error\s*\(%\))$", re.I)
@@ -53,7 +59,7 @@ SECTION_PATTERN = re.compile(
     r"Methods?|Methodology|Approach|Experiments?|Results?|Evaluation|"
     r"Discussion|Conclusions?|Limitations|Acknowledgments?|Acknowledgements?|"
     r"References|Bibliography|"
-    r"Appendix|Appendices|(?:Supplementary|Supplemental)(?:\s+Materials?)?|"
+    r"Appendix|Appendices|(?:Supplementary|Supplemental)(?:\s+Materials?)?|(?:NeurIPS\s+)?Paper\s+Checklist|"
     r"摘要|引言|相关工作|背景|方法|实验|结果|讨论|结论|局限|致谢|参考文献|附录)"
     r"(?P<suffix>[ \t]+(?-i:[A-Z0-9])[.)]?)?"
     r"(?:[ \t]*[:：–—-][ \t]*(?P<description>.+)|(?P<appendix_name>[ \t]+.+))?[ \t]*$",
@@ -74,8 +80,35 @@ _APPENDICES = {
     "appendix", "appendices",
     "supplementary", "supplementary material", "supplementary materials",
     "supplemental", "supplemental material", "supplemental materials",
+    "paper checklist", "neurips paper checklist",
     "附录",
 }
+_LEADING_HASH = re.compile(r"^( {0,3})#", re.M)
+_STANDALONE_SECTION_NUM = re.compile(
+    r"^(?:\d{1,2}(?:\.\d{1,2}){0,3}|(?-i:[A-Z])(?:\.\d{1,2}){1,3}|(?-i:I{1,3}|IV|VI{0,3}|IX|XI{0,3}))\.?$"
+    r"|^(?-i:[A-Z])[.)]$|^(?-i:[A-Z])$"
+)
+_MATH_OR_CODE_SYMBOLS = frozenset("=≤≥≠≈∼∈∉⊂⊆←→↔⇒±∑∏∫")
+_PSEUDOCODE_HEAD = re.compile(
+    r"^(?:\d+\s*:\s*)?(?:for|while|if|elif|else|return|repeat|until|do|end|write|read|require|ensure)\b",
+    re.I,
+)
+_MID_SENTENCE_PERIOD = re.compile(
+    r"\b(?!(?i:vs|et\s+al|fig|figs|eq|eqs|sec|secs|tab|tabs|app|cf|dr|mr|mrs|prof|inc|ltd|no))[A-Za-z]{2,}\.\s+[A-Z]"
+)
+_HEADING_NUMBER_LEAD = re.compile(rf"^{_SECTION_PREFIX}", re.I)
+_STANDALONE_METRIC_NUM = re.compile(r"(?<![A-Za-z0-9.-])[+-]?\d+(?:\.\d+)?%?(?![A-Za-z0-9.])")
+_LATIN_WORD_3 = re.compile(r"[A-Za-z]{3,}")
+_AUTHOR_MARKERS = re.compile(r"[@†‡∗⇤§¶]|https?://", re.I)
+_SCRIPT_DIGITS = re.compile(r"([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎])")
+
+
+@dataclass(frozen=True, slots=True)
+class TextRun:
+    text: str
+    bbox: BBox
+    baseline: float
+    size: float
 
 
 @dataclass(slots=True)
@@ -86,10 +119,18 @@ class TextLine:
     is_bold: bool
     height: float | None = None
     axis_ticks: tuple[BBox, ...] = ()
+    dominant_size: float | None = None
+    vertical: bool = False
+    baseline: float | None = None
+    runs: tuple[TextRun, ...] = ()
 
     @property
     def visual_height(self) -> float:
-        return self.height if self.height is not None else median(self.font_sizes)
+        return self.height if self.height is not None else self.main_font_size
+
+    @property
+    def main_font_size(self) -> float:
+        return self.dominant_size if self.dominant_size is not None else median(self.font_sizes)
 
 
 @dataclass(slots=True)
@@ -98,13 +139,22 @@ class TextBlock:
     lines: list[TextLine]
     bbox: BBox
     heading_level: int = 0
+    is_table: bool = False
+    equation_number: str | None = None
+
+    @property
+    def raw_text(self) -> str:
+        text = "\n".join(line.text for line in self.lines)
+        return text if self.is_table else _join_wrapped_words(text)
 
     @property
     def text(self) -> str:
-        text = _join_wrapped_words("\n".join(line.text for line in self.lines))
+        text = self.raw_text
         if self.heading_level:
             text = " ".join(part.strip() for part in text.splitlines() if part.strip())
-        return f"{'#' * self.heading_level} {text}" if self.heading_level else text
+            return f"{'#' * self.heading_level} {text}"
+        # 对非标题块行首的 '#' 进行转义，防止表格中的 '# params'、'# layers' 被识别为 Markdown 一级标题
+        return _LEADING_HASH.sub(r"\1\\#", text)
 
     @property
     def is_bold(self) -> bool:
@@ -178,6 +228,54 @@ class FigureRegion:
     window: BBox
     drawing_floor: float
     vector_box: BBox | None
+    panels: tuple[BBox, ...] = ()
+
+
+def _linked_figure_panels(
+    clusters: Sequence[BBox], window: BBox, caption: TextLine, blocks: Sequence[TextBlock],
+) -> tuple[BBox, ...]:
+    left, top, right, bottom = window
+    height = caption.visual_height
+    candidates = [
+        box for box in clusters if top <= box[1] < box[3] <= bottom + 1.0
+        and left - 2.0 <= box[0] < box[2] <= right + 2.0
+    ]
+    panels = [
+        box for box in candidates if box[2] - box[0] >= 4 * height and box[3] - box[1] >= 2 * height
+    ]
+    seeds = [
+        box for box in panels if bottom - box[3] <= 2.5 * height
+        and min(box[2], caption.bbox[2]) > max(box[0], caption.bbox[0])
+    ]
+    if not seeds:
+        return ()
+    component = [max(seeds, key=lambda box: box[3])]
+    remaining = [box for box in candidates if box not in component]
+    for parent in component:
+        connected = [
+            box for box in remaining
+            if max(parent[0], box[0]) - min(parent[2], box[2]) <= 1.35 * height
+            and max(parent[1], box[1]) - min(parent[3], box[3]) <= 1.35 * height
+        ]
+        component.extend(connected)
+        remaining = [box for box in remaining if box not in connected]
+    if sum(box in component for box in panels) < 2:
+        return ()
+    envelope = union_bbox(component)
+    if any(
+        line is not caption and line.bbox[1] < bottom + 1.5 * height and line.bbox[3] > envelope[1]
+        and _in_lane(line.bbox, envelope[0], envelope[2])
+        and (
+            FIGURE_CAPTION.match(line.text) or is_table_caption(line.text)
+            or (line.bbox[1] < bottom and is_body_paragraph_line(line.text) and not any(
+                inside_figure(line.bbox, (x0 - 2, y0 - 2, x1 + 2, y1 + 2))
+                for x0, y0, x1, y1 in component
+            ))
+        )
+        for block in blocks for line in block.lines
+    ):
+        return ()
+    return tuple(component)
 
 
 def figure_region(
@@ -188,9 +286,17 @@ def figure_region(
     cap_top = caption.bbox[1]
     window_top = cap_top - (bottom - top) * options.max_figure_height_ratio
     column = classify_column(caption.bbox, bounds, options) if two_columns else "full"
-    if column == "left" and _spans_both_columns(caption, blocks, clusters, bounds, window_top, options):
-        column = "full"
     middle = (left + right) / 2
+    if column == "left":
+        if _spans_both_columns(caption, blocks, clusters, bounds, window_top, options):
+            column = "full"
+        else:
+            linked = _linked_figure_panels(clusters, (left, window_top, right, cap_top), caption, blocks)
+            if len(linked) >= 3:
+                box = union_bbox(list(linked))
+                if box[0] < middle < box[2]:
+                    return FigureRegion((left, window_top, right, cap_top), box[1],
+                                        (box[0], box[1], box[2], min(cap_top, box[3])), linked)
     if column == "left":
         right = max(middle, caption.bbox[2])
     elif column == "right":
@@ -216,13 +322,67 @@ def figure_region(
         if boundary - 4 <= box[1] < cap_top and drawing_floor < min(cap_top, box[3]) and box[3] <= cap_top + 4
         and _in_lane(box, left, right)
     ]
+    if not panels and (linked := _linked_figure_panels(clusters, (left, top, right, cap_top), caption, blocks)):
+        box = union_bbox(list(linked))
+        return FigureRegion((left, top, right, cap_top), box[1], (box[0], box[1], box[2], min(cap_top, box[3])), linked)
     return FigureRegion((left, top, right, cap_top), drawing_floor, union_bbox(panels) if panels else None)
+
+
+def inside_figure(box: BBox, figure: BBox) -> bool:
+    return box[0] >= figure[0] and box[1] >= figure[1] and box[2] <= figure[2] and box[3] <= figure[3]
+
+
+def _rotated_label_figure(caption: TextLine, lines: list[TextLine], page: _ParsedPage, region: FigureRegion,
+                          options: PDFParseOptions) -> BBox | None:
+    """Use repeated rotated labels and a drawing cluster to recover a tall figure."""
+    left, _, right, cap_top = region.window
+    height = caption.visual_height
+    bounds = page.bounds
+    page_area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
+    if page_area <= 0:
+        return None
+    candidates: list[BBox] = []
+    for x0, y0, x1, y1 in page.drawing_clusters:
+        if not 0 <= cap_top - min(cap_top, y1) <= 4 * height or y0 >= cap_top - 6 * height:
+            continue
+        if x0 < left - height or x1 > right + height or x1 - x0 < 0.25 * (right - left):
+            continue
+        figure = (max(left, x0 - height), max(bounds[1], y0 - height), min(right, x1 + height), cap_top)
+        ratio = (figure[2] - figure[0]) * (figure[3] - figure[1]) / page_area
+        if not options.min_chart_area_ratio <= ratio <= options.max_chart_area_ratio:
+            continue
+        labels = [line for line in lines if line.vertical and inside_figure(line.bbox, figure)]
+        if len(labels) < 12:
+            continue
+        # Two rows share several x positions. Single axes or individual margin labels do not.
+        labels.sort(key=lambda line: line.bbox[0])
+        columns: list[list[TextLine]] = []
+        for line in labels:
+            if not columns or line.bbox[0] - columns[-1][0].bbox[0] > 0.35 * height:
+                columns.append([])
+            columns[-1].append(line)
+        repeated = sum(
+            max(line.bbox[1] for line in column) - min(line.bbox[3] for line in column) > 2 * height
+            for column in columns
+        )
+        if repeated < 6 or any(
+            not line.vertical and line is not caption and line.bbox[1] < cap_top
+            and line.bbox[3] > figure[1] and _in_lane(line.bbox, figure[0], figure[2])
+            and (is_body_paragraph_line(line.text) or FIGURE_CAPTION.match(line.text) or is_table_caption(line.text))
+            for line in lines
+        ):
+            continue
+        candidates.append(figure)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _join_wrapped_words(text: str) -> str:
     def join(match: re.Match[str]) -> str:
         start, end = match.span()
         if start and text[start - 1].isalpha() and text[end].isalpha():
+            proper_name = text[end].isupper() and text[end + 1:end + 2].islower()
+            if match[1] == "-" and (proper_name or _COMPOUND_CONTINUATION.match(text, end)):
+                return "-"
             return ""
         return match[0]
 
@@ -232,7 +392,8 @@ def _join_wrapped_words(text: str) -> str:
 def sanitize_block_text(text: str, *, normalize_nfkc: bool = True, preserve_trailing_soft_hyphen: bool = False) -> str:
     text = _ARTIFACTS.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
     if normalize_nfkc:
-        text = unicodedata.normalize("NFKC", text)
+        parts = _SCRIPT_DIGITS.split(text)
+        text = "".join(part if i % 2 else unicodedata.normalize("NFKC", part) for i, part in enumerate(parts))
     if preserve_trailing_soft_hyphen and text.rstrip().endswith("\u00ad"):
         return _join_wrapped_words(text.rstrip()[:-1]) + "\u00ad"
     return _join_wrapped_words(text)
@@ -242,9 +403,12 @@ def merge_orphan_punctuation_lines(blocks: list[TextBlock], bounds: BBox, option
     """Join WeKnora's punctuation-only fragments within a visual column."""
     result: list[TextBlock] = []
     for block in blocks:
+        if block.is_table:
+            result.append(block)
+            continue
         joined: list[TextLine] = []
         for line in block.lines:
-            preceding = joined[-1] if joined else (result[-1].lines[-1] if result else None)
+            preceding = joined[-1] if joined else (result[-1].lines[-1] if result and not result[-1].is_table else None)
             text = line.text.strip()
             punctuation = 0 < len(text) <= 4 and all(c in ".,;:!?…·" or c.isspace() for c in text)
             if preceding is not None and punctuation:
@@ -445,9 +609,11 @@ def _strip_chart_text_debris(
             j += 1
         if j - i >= 3 and not _tail_looks_like_numeric_table(lines[max(0, i - 2):j]):
             start = i - 1 if i and connected(lines[i - 1], lines[i]) else i
-            end = j + 1 if j < len(lines) and connected(lines[i], lines[j]) else j
+            end = j + 1 if j < len(lines) and connected(lines[j - 1], lines[j]) else j
             has_context = any(
-                line is caption or (not _FIGURE_REFERENCE.match(line.text) and _CHART_CONTEXT.search(line.text))
+                line is caption
+                or (caption is None and bool(FIGURE_CAPTION.match(line.text)))
+                or (not _FIGURE_REFERENCE.match(line.text) and _CHART_CONTEXT.search(line.text))
                 for line in lines[start:end]
             )
             # Tick rows may be separated from their caption by explanatory text.
@@ -473,6 +639,13 @@ def _strip_lines_above_figure_captions(
         if id(caption) not in surviving:
             continue
         region = figure_region(caption, page.blocks, bounds, page.two_columns, page.drawing_clusters, options)
+        if options.render_vector_figures and region.panels and region.vector_box is not None:
+            page.panel_figures[id(caption)] = (region.vector_box, region.panels)
+            continue
+        if options.render_vector_figures and (box := _rotated_label_figure(caption, visual, page, region, options)):
+            page.rotated_figures[id(caption)] = box
+            # Keep the words available until a crop has actually been rendered.
+            continue
         left, top, right, cap_top = region.window
         lane_bitmaps = [box for box in page.bitmap_bounds if box[0] < right and box[2] > left]
         lane = []
@@ -516,7 +689,7 @@ def _strip_lines_above_figure_captions(
     return [line for line in lines if id(line) not in removed]
 
 
-def _strip_repeating_lines(pages: list[list[TextLine]]) -> list[list[TextLine]]:
+def _strip_repeating_lines(pages: list[list[TextLine]], protected: set[int]) -> list[list[TextLine]]:
     if len(pages) < 4:
         return pages
     edges: Counter[str] = Counter()
@@ -526,7 +699,7 @@ def _strip_repeating_lines(pages: list[list[TextLine]]) -> list[list[TextLine]]:
     threshold = max(2, len(pages) * 3 // 5)
     repeating = {text for text, count in edges.items() if count >= threshold}
     return [
-        [line for i, line in enumerate(lines) if i not in indices or line.text not in repeating]
+        [line for i, line in enumerate(lines) if i not in indices or line.text not in repeating or id(line) in protected]
         for lines, indices in zip(pages, page_edges, strict=True)
     ]
 
@@ -542,20 +715,28 @@ def _visual_edge_indices(lines: list[TextLine], tolerance: float = 4) -> set[int
 def _strip_arxiv_and_page_num_lines(lines: list[TextLine], bounds: BBox) -> list[TextLine]:
     edges = _visual_edge_indices(lines)
     margin = 0.1 * (bounds[3] - bounds[1])
+
+    def watermark(line: TextLine) -> bool:
+        if not _ARXIV_LINE.match(line.text):
+            return False
+        near_edge = line.bbox[1] < bounds[1] + 0.15 * (bounds[3] - bounds[1]) or line.bbox[3] > bounds[3] - margin
+        footer = line.bbox[3] > bounds[3] - margin / 2
+        return line.vertical or (near_edge and bool(_ARXIV_STAMP.fullmatch(line.text))) or (
+            footer and bool(_ARXIV_ID_ONLY.fullmatch(line.text))
+        )
+
     kept = []
     for index, line in enumerate(lines):
         text = line.text
-        if _ARXIV_LINE.match(text):
+        if watermark(line):
             continue
         if _PAGE_NUMBER.fullmatch(text):
             neighbors = lines[max(0, index - 1):index] + lines[index + 1:index + 2]
-            if any(_ARXIV_LINE.match(other.text) for other in neighbors):
+            if any(watermark(other) for other in neighbors):
                 continue
             if index in edges and any(_PAGE_CONTEXT.search(other.text) for other in neighbors):
                 continue
-        if text := _ARXIV_INLINE.sub("", text).strip():
-            line.text = text
-            kept.append(line)
+        kept.append(line)
     edges = _visual_edge_indices(kept)
     return [
         line for i, line in enumerate(kept) if not _PAGE_LABEL.fullmatch(line.text)
@@ -563,43 +744,241 @@ def _strip_arxiv_and_page_num_lines(lines: list[TextLine], bounds: BBox) -> list
     ]
 
 
-def clean_pages(pages: list[_ParsedPage], options: PDFParseOptions) -> None:
+def _printed_page_numbers(pages: list[_ParsedPage]) -> set[int]:
+    candidates: dict[int, list[tuple[TextLine, str, float, float]]] = defaultdict(list)
+    for page in pages:
+        x0, y0, x1, y1 = page.bounds
+        for block in page.blocks:
+            if block.is_table or len(block.lines) != 1:
+                continue
+            line = block.lines[0]
+            match = _FOOTER_NUMBER.fullmatch(line.text)
+            if match and line.bbox[1] > y1 - 0.08 * (y1 - y0):
+                x = ((line.bbox[0] + line.bbox[2]) / 2 - x0) / max(x1 - x0, 1)
+                y = (line.bbox[3] - y0) / max(y1 - y0, 1)
+                candidates[page.number].append((line, match[1], x, y))
+    removals = set()
+    for page, entries in candidates.items():
+        for line, number, x, y in entries:
+            matches, suffixes = set(), set()
+            for nearby in (page - 2, page - 1, page + 1, page + 2):
+                for _, other, nx, ny in candidates.get(nearby, ()):
+                    if abs(y - ny) > 0.02 or min(abs(x - nx), abs(x + nx - 1)) > 0.045:
+                        continue
+                    expected = str(int(other) + page - nearby)
+                    if int(number) == int(expected):
+                        matches.add(nearby)
+                    elif len(expected) >= 2 and number.endswith(expected):
+                        suffixes.add(nearby)
+            if matches or len(suffixes) >= 2:
+                removals.add(id(line))
+    return removals
+
+
+def _merge_cross_block_wraps(page: _ParsedPage, vocabulary: set[str]) -> None:
+    blocks: list[TextBlock] = []
+    for block in page.blocks:
+        previous = blocks[-1] if blocks else None
+        if previous is not None and not previous.is_table and not block.is_table:
+            last, first = previous.lines[-1], block.lines[0]
+            prefix = re.search(r"([^\W\d_]{2,})([-\u00ad])\Z", last.text)
+            suffix = _WORD.match(first.text)
+            if prefix and suffix and suffix[0][0].islower() and len(last.text) >= 24 and len(first.text) >= 16:
+                joined = (prefix[1] + suffix[0]).casefold()
+                compound = (prefix[1] + "-" + suffix[0]).casefold()
+                height = max(last.visual_height, first.visual_height)
+                if (
+                    -0.35 * height <= first.bbox[1] - last.bbox[3] <= 0.65 * height
+                    and abs(last.bbox[0] - first.bbox[0]) <= 0.55 * height
+                    and abs(last.main_font_size - first.main_font_size) <= 0.18 * height
+                    and not last.is_bold and not first.is_bold
+                    and (prefix[2] == "\u00ad" or (joined in vocabulary and compound not in vocabulary))
+                ):
+                    previous.lines.extend(block.lines)
+                    previous.bbox = union_bbox([previous.bbox, block.bbox])
+                    continue
+        blocks.append(block)
+    page.blocks[:] = blocks
+
+
+def clean_pages(pages: list[_ParsedPage], options: PDFParseOptions, metadata_title: str = "") -> None:
+    page_numbers = _printed_page_numbers(pages) if options.strip_repeating_edges else set()
     page_lines = []
     for page in pages:
         visual = sorted(
-            (line for block in page.blocks for line in block.lines if line.text),
+            (line for block in page.blocks if not block.is_table for line in block.lines if line.text),
             key=lambda line: (line.bbox[1], line.bbox[0]),
         )
-        lines = _strip_arxiv_and_page_num_lines(visual, page.bounds)
+        lines = _strip_arxiv_and_page_num_lines([line for line in visual if id(line) not in page_numbers], page.bounds)
         if options.strip_chart_text_debris or options.render_vector_figures:
             lines = _strip_lines_above_figure_captions(lines, page, options)
         page_lines.append(lines)
-    without_repeated = _strip_repeating_lines(page_lines) if options.strip_repeating_edges else page_lines
+    without_repeated = page_lines
+    if options.strip_repeating_edges and len(pages) >= 4:
+        protected = set()
+        if pages[0].number == 1:
+            heights = [line.main_font_size for lines in page_lines for line in lines]
+            _, group = _title_candidate(pages[0].blocks, pages[0].bounds, median(heights) if heights else 1.0, options, metadata_title)
+            protected = {id(line) for block in group for line in block.lines}
+        without_repeated = _strip_repeating_lines(page_lines, protected)
+    vocabulary = {word.casefold() for lines in without_repeated for line in lines for word in _WORD.findall(line.text)}
     for page, lines in zip(pages, without_repeated, strict=True):
         kept = {id(line) for line in lines}
         for block in page.blocks:
+            if block.is_table:
+                continue
             block.lines = [line for line in block.lines if id(line) in kept]
             if block.lines:
                 block.bbox = union_bbox([line.bbox for line in block.lines])
         page.blocks[:] = [block for block in page.blocks if block.lines]
+        _merge_cross_block_wraps(page, vocabulary)
 
 
 def _short_heading(text: str, *, max_len: int = 80) -> bool:
-    return len(text) <= max_len and "\n" not in text and not text.endswith(tuple(".。!！?？,，;；:："))
+    return (
+        len(text) <= max_len
+        and "\n" not in text
+        and not text.startswith((",", ";", ":", ")"))
+        and not text.endswith(tuple(".。!！?？,，;；:：-–—"))
+    )
 
 
 def _same_heading_style(first: TextLine, second: TextLine) -> bool:
-    return first.is_bold == second.is_bold and abs(max(first.font_sizes) - max(second.font_sizes)) <= 0.5
+    return first.is_bold == second.is_bold and abs(first.main_font_size - second.main_font_size) <= 0.5
+
+
+def _has_balanced_delimiters(text: str) -> bool:
+    # 剥离合法的 '1) ' 或 'A) ' 章节前缀后再检查括号配对，过滤跨行截断的公式碎片
+    body = re.sub(r"^(?:[A-Z0-9]{1,3})\)[ \t]+", "", text)
+    return body.count("(") == body.count(")") and body.count("[") == body.count("]")
+
+
+def _is_non_heading_artifact(text: str) -> bool:
+    """拦截公式、伪代码、实验数值表格行、段首引导句与作者联系信息，防止误标为视觉标题。"""
+    if any(ch in _MATH_OR_CODE_SYMBOLS for ch in text) or not _has_balanced_delimiters(text):
+        return True
+    if _AUTHOR_MARKERS.search(text) or _PROSE_LEAD.match(text) or ". . ." in text or "…" in text:
+        return True
+    unnumbered_body = _HEADING_NUMBER_LEAD.sub("", text, count=1)
+    if _MID_SENTENCE_PERIOD.search(unnumbered_body):
+        return True
+    if _PSEUDOCODE_HEAD.match(text) and not SECTION_PATTERN.fullmatch(text):
+        return True
+    if not _CJK.search(text) and not _LATIN_WORD_3.search(text):
+        return True
+    has_section_prefix = bool(_NUMBERED_HEADING.match(text) or _ROMAN_HEADING.match(text) or _LETTERED_HEADING.match(text))
+    if not has_section_prefix and len(_STANDALONE_METRIC_NUM.findall(text)) >= 2:
+        return True
+    return False
 
 
 def _block_heading_text(block: TextBlock) -> str | None:
+    raw = block.raw_text
     if len(block.lines) == 1:
-        return block.text if _short_heading(block.text) else None
+        return raw if _short_heading(raw) else None
     if 2 <= len(block.lines) <= 3 and all(_same_heading_style(block.lines[0], line) for line in block.lines[1:]):
-        flat = " ".join(part.strip() for part in block.text.splitlines() if part.strip())
+        flat = " ".join(part.strip() for part in raw.splitlines() if part.strip())
         if _short_heading(flat, max_len=100):
             return flat
     return None
+
+
+def _can_pair_section_number(num_line: TextLine, title_line: TextLine, body: float) -> bool:
+    num_text = num_line.text.strip()
+    title_text = title_line.text.strip()
+    if not _STANDALONE_SECTION_NUM.fullmatch(num_text) or not title_text:
+        return False
+    # 单个无标点大写字母（如 'A'）必须具备加粗或放大排版特征，避免误拼接图表标签
+    if len(num_text) == 1 and num_text.isalpha():
+        if not ((num_line.is_bold and title_line.is_bold) or min(num_line.main_font_size, title_line.main_font_size) >= 1.12 * body):
+            return False
+    if not re.match(r"^[A-Za-z\u3400-\u9fff]", title_text):
+        return False
+    if not _short_heading(title_text, max_len=95) or _FIGURE_REFERENCE.match(title_text) or is_table_caption(title_text):
+        return False
+    if _is_non_heading_artifact(title_text):
+        return False
+    if abs(num_line.main_font_size - title_line.main_font_size) > 1.5:
+        return False
+    h = max(num_line.visual_height, title_line.visual_height, 1.0)
+    same_baseline = abs(num_line.bbox[3] - title_line.bbox[3]) <= 0.55 * h or abs(num_line.bbox[1] - title_line.bbox[1]) <= 0.55 * h
+    adjacent_x = -2.0 <= title_line.bbox[0] - num_line.bbox[2] <= 4.5 * h
+    return same_baseline and adjacent_x
+
+
+def _merge_inline_section_numbers(blocks: list[TextBlock], body: float, bounds: BBox) -> list[TextBlock]:
+    """合并 LaTeX 模板中位于同一视觉基线却被拆成两行或两块的章节编号与标题文本（如 '1' + 'Introduction'）。"""
+    all_lines = [ln for b in blocks for ln in b.lines]
+    max_col_gap = 0.22 * max(1.0, bounds[2] - bounds[0])
+
+    def has_third_column_on_row(num_ln: TextLine, title_ln: TextLine) -> bool:
+        h = max(num_ln.visual_height, title_ln.visual_height, 1.0)
+        for other in all_lines:
+            if other is num_ln or other is title_ln:
+                continue
+            # 仅当紧邻右侧（同一栏/同一表格宽度内）存在同基线第三列时才判定为表格行，避免右栏正文误伤左栏标题
+            if (
+                abs(other.bbox[3] - title_ln.bbox[3]) <= 0.55 * h
+                and title_ln.bbox[2] - 1.0 <= other.bbox[0] <= title_ln.bbox[2] + max_col_gap
+            ):
+                return True
+        return False
+
+    # 1. 先合并同一 TextBlock 内部的同基线「编号行 + 标题行」（如 ICLR/LoRA 模板中的 '4.1' + 'METHOD'）
+    for block in blocks:
+        if block.is_table or len(block.lines) < 2:
+            continue
+        merged_lines: list[TextLine] = []
+        idx = 0
+        while idx < len(block.lines):
+            cur = block.lines[idx]
+            if idx + 1 < len(block.lines):
+                nxt = block.lines[idx + 1]
+                if _can_pair_section_number(cur, nxt, body) and not has_third_column_on_row(cur, nxt):
+                    combined = TextLine(
+                        f"{cur.text.strip()} {nxt.text.strip()}",
+                        union_bbox([cur.bbox, nxt.bbox]),
+                        (*cur.font_sizes, *nxt.font_sizes),
+                        cur.is_bold or nxt.is_bold,
+                        nxt.height if nxt.height is not None else cur.height,
+                        (*cur.axis_ticks, *nxt.axis_ticks),
+                        nxt.main_font_size,
+                    )
+                    merged_lines.append(combined)
+                    idx += 2
+                    continue
+            merged_lines.append(cur)
+            idx += 1
+        if len(merged_lines) != len(block.lines):
+            block.lines = merged_lines
+            block.bbox = union_bbox([ln.bbox for ln in merged_lines])
+
+    # 2. 再合并相邻两个独立 TextBlock 的同基线「单行编号块 + 标题块」（如 ACL 模板中的 '1' + 'Introduction'）
+    merged_blocks: list[TextBlock] = []
+    idx = 0
+    while idx < len(blocks):
+        cur_b = blocks[idx]
+        if len(cur_b.lines) == 1 and idx + 1 < len(blocks):
+            nxt_b = blocks[idx + 1]
+            if not nxt_b.is_table and 1 <= len(nxt_b.lines) <= 3 and _block_heading_text(nxt_b) is not None:
+                num_ln, title_ln = cur_b.lines[0], nxt_b.lines[0]
+                if _can_pair_section_number(num_ln, title_ln, body) and not has_third_column_on_row(num_ln, title_ln):
+                    nxt_b.lines[0] = TextLine(
+                        f"{num_ln.text.strip()} {title_ln.text.strip()}",
+                        union_bbox([num_ln.bbox, title_ln.bbox]),
+                        (*num_ln.font_sizes, *title_ln.font_sizes),
+                        num_ln.is_bold or title_ln.is_bold,
+                        title_ln.height if title_ln.height is not None else num_ln.height,
+                        (*num_ln.axis_ticks, *title_ln.axis_ticks),
+                        title_ln.main_font_size,
+                    )
+                    nxt_b.bbox = union_bbox([ln.bbox for ln in nxt_b.lines])
+                    merged_blocks.append(nxt_b)
+                    idx += 2
+                    continue
+        merged_blocks.append(cur_b)
+        idx += 1
+    return merged_blocks
 
 
 def _section_key(match: re.Match[str]) -> str:
@@ -608,6 +987,9 @@ def _section_key(match: re.Match[str]) -> str:
 
 def _section_match(text: str, *, strong: bool = False) -> re.Match[str] | None:
     if not _short_heading(text, max_len=100) or not (match := SECTION_PATTERN.fullmatch(text)):
+        return None
+    # 全小写单词（如表格表头 'method'、'results'）不是学术章节标题
+    if any("a" <= c <= "z" for c in text) and text == text.lower():
         return None
     appendix = _section_key(match) in _APPENDICES
     if match["suffix"] and not appendix:
@@ -622,7 +1004,7 @@ def _section_match(text: str, *, strong: bool = False) -> re.Match[str] | None:
 def _visual_level(text: str, height: float, body: float, *, max_len: int = 80) -> int:
     minimum = 4 if _CJK.search(text) or _NUMBERED_HEADING.match(text) else 8
     if (len(text) < minimum or not _short_heading(text, max_len=max_len) or _FIGURE_REFERENCE.match(text)
-            or is_table_caption(text) or "=" in text or not any(c.isalpha() for c in text)):
+            or is_table_caption(text) or _is_non_heading_artifact(text) or not any(c.isalpha() for c in text)):
         return 0
     return 2 if height >= 1.15 * body else 0
 
@@ -630,12 +1012,13 @@ def _visual_level(text: str, height: float, body: float, *, max_len: int = 80) -
 def _is_distinct_heading_line(line: TextLine, body: float, detect_headings: bool) -> bool:
     if not detect_headings:
         return False
-    if _visual_level(line.text, max(line.font_sizes), body):
+    if _visual_level(line.text, line.main_font_size, body):
         return True
     return (
         line.is_bold and _short_heading(line.text) and len(line.text) >= 4
         and bool(_NUMBERED_HEADING.match(line.text))
-        and not _FIGURE_REFERENCE.match(line.text) and not is_table_caption(line.text) and "=" not in line.text
+        and not _FIGURE_REFERENCE.match(line.text) and not is_table_caption(line.text)
+        and not _is_non_heading_artifact(line.text)
     )
 
 
@@ -644,11 +1027,14 @@ def _split_at_headings(blocks: list[TextBlock], body: float, detect_headings: bo
     next_index = max((block.index for block in blocks), default=0) + 1
     result = []
     for block in blocks:
+        if block.is_table:
+            result.append(block)
+            continue
         groups: list[list[TextLine]] = [[]]
         index = 0
         while index < len(block.lines):
             line = block.lines[index]
-            strong = line.is_bold or (detect_headings and bool(_visual_level(line.text, max(line.font_sizes), body)))
+            strong = line.is_bold or (detect_headings and bool(_visual_level(line.text, line.main_font_size, body)))
             if (index == 0 or strong) and _section_match(line.text, strong=strong):
                 if groups[-1]:
                     groups.append([])
@@ -670,7 +1056,8 @@ def _split_at_headings(blocks: list[TextBlock], body: float, detect_headings: bo
                     or (end < len(block.lines) and not _same_heading_style(line, block.lines[end]))
                 )
                 if has_contrasting_neighbor and _short_heading(candidate, max_len=100) and (
-                    not _FIGURE_REFERENCE.match(candidate) and not is_table_caption(candidate) and "=" not in candidate
+                    not _FIGURE_REFERENCE.match(candidate) and not is_table_caption(candidate)
+                    and not _is_non_heading_artifact(candidate)
                 ):
                     if groups[-1]:
                         groups.append([])
@@ -687,33 +1074,134 @@ def _split_at_headings(blocks: list[TextBlock], body: float, detect_headings: bo
     return result
 
 
-def _find_title(blocks: list[TextBlock], bounds: BBox, body: float, options: PDFParseOptions, metadata: str) -> str:
+def _can_merge_title_continuation(prev: TextBlock, nxt: TextBlock, prev_height: float, bounds: BBox, options: PDFParseOptions) -> bool:
+    """判断相邻块是否为同一多行论文主标题的续行块。"""
+    nxt_text = " ".join(nxt.raw_text.split())
+    if not nxt_text or len(nxt.lines) > 2 or _AUTHOR_MARKERS.search(nxt_text):
+        return False
+    if (_section_match(nxt_text, strong=True) or _FIGURE_REFERENCE.match(nxt_text)
+            or _NUMBERED_HEADING.match(nxt_text) or is_table_caption(nxt_text) or "=" in nxt_text):
+        return False
+    nxt_height = median(line.main_font_size for line in nxt.lines)
+    if abs(prev_height - nxt_height) > 1.0 or prev.is_bold != nxt.is_bold:
+        return False
+    line_h = max(prev.lines[-1].visual_height, nxt.lines[0].visual_height, 1.0)
+    gap = nxt.bbox[1] - prev.bbox[3]
+    # 大字号紧凑双行主标题的上下行松散框常有 2~4pt 轻微重叠，需保证下一行真实下移且间距合理
+    if nxt.bbox[1] <= prev.bbox[1] + 0.45 * line_h or not (-0.35 * line_h <= gap <= 1.8 * line_h):
+        return False
+    width = bounds[2] - bounds[0]
+    mid_x = (bounds[0] + bounds[2]) / 2
+    both_centered = (
+        abs((prev.bbox[0] + prev.bbox[2]) / 2 - mid_x) <= 0.2 * width
+        and abs((nxt.bbox[0] + nxt.bbox[2]) / 2 - mid_x) <= 0.2 * width
+    )
+    same_left = abs(prev.bbox[0] - nxt.bbox[0]) <= 12.0
+    return both_centered or same_left or classify_column(prev.bbox, bounds, options) == classify_column(nxt.bbox, bounds, options)
+
+
+def _title_candidate(
+    blocks: list[TextBlock], bounds: BBox, body: float, options: PDFParseOptions, metadata: str,
+) -> tuple[str, list[TextBlock]]:
     _, top, _, bottom = bounds
-    top_blocks = sorted(blocks, key=lambda block: block.bbox[1])[:8]
+    ordered = sorted(blocks, key=lambda block: (block.bbox[1], block.bbox[0]))[:10]
     match_title = " ".join(metadata.split()).casefold()
-    candidates = []
+    candidates: list[tuple[bool, bool, float, float, str, list[TextBlock]]] = []
     preceding_prose = False
-    for block in top_blocks:
-        text = " ".join(block.text.split())
-        if (block.bbox[1] > top + 0.35 * (bottom - top) or _section_match(text, strong=True)
-                or _FIGURE_REFERENCE.match(text) or _NUMBERED_HEADING.match(text)
-                or is_table_caption(text) or "=" in text):
+    consumed_ids: set[int] = set()
+    for idx, block in enumerate(ordered):
+        if id(block) in consumed_ids:
             continue
-        if match_title and text.casefold() == match_title:
-            block.heading_level = 1
-            return text
-        height = median(max(line.font_sizes) for line in block.lines)
+        raw = " ".join(block.raw_text.split())
+        if block.bbox[1] > top + 0.35 * (bottom - top):
+            continue
+        if _section_match(raw, strong=True):
+            break
+        if (_FIGURE_REFERENCE.match(raw) or _NUMBERED_HEADING.match(raw)
+                or is_table_caption(raw) or "=" in raw or _AUTHOR_MARKERS.search(raw)):
+            continue
+        height = median(line.main_font_size for line in block.lines)
+        group = [block]
+        total_lines = len(block.lines)
+        look = idx + 1
+        while look < len(ordered) and total_lines < 4:
+            nxt = ordered[look]
+            if nxt.bbox[1] > top + 0.38 * (bottom - top):
+                break
+            if _can_merge_title_continuation(group[-1], nxt, height, bounds, options):
+                group.append(nxt)
+                total_lines += len(nxt.lines)
+                look += 1
+            else:
+                break
+        text = " ".join(" ".join(b.raw_text.split()) for b in group)
+        matches_metadata = bool(match_title and text.casefold() == match_title)
         minimum = 4 if _CJK.search(text) else 8
-        if not preceding_prose and options.detect_headings and height >= 1.35 * body and minimum <= len(text) <= 220 and len(block.lines) <= 3:
-            if not text.endswith(tuple(".。!！?？,，;；:：")) and any(c.isalpha() for c in text):
-                full = classify_column(block.bbox, bounds, options) == "full"
-                candidates.append((full, height, text, block))
-        preceding_prose |= is_body_paragraph_line(text) and text.endswith((".", "。", "!", "！", "?", "？"))
+        # 11pt LaTeX \Large 主标题字号为 14.4pt（14.4 / 11 = 1.309），使用 1.25 倍阈值避免漏提 ACL/JMLR 标题
+        visual_title = (not preceding_prose and options.detect_headings and height >= 1.25 * body
+                        and minimum <= len(text) <= 240 and total_lines <= 4
+                        and not text.endswith(tuple(".。,，;；:：-–—")) and any(c.isalpha() for c in text))
+        if matches_metadata or visual_title:
+            union = union_bbox([b.bbox for b in group])
+            full = classify_column(union, bounds, options) == "full"
+            candidates.append((matches_metadata, full, round(height, 2), -group[0].bbox[1], text, group))
+            consumed_ids.update(id(extra) for extra in group[1:])
+        preceding_prose |= is_body_paragraph_line(raw) and raw.endswith((".", "。", "!", "！", "?", "？"))
     if not candidates:
-        return metadata
-    _, _, title, block = max(candidates, key=lambda candidate: candidate[:2])
-    block.heading_level = 1
+        return metadata, []
+    *_, title, winner = max(candidates, key=lambda candidate: candidate[:4])
+    return title, winner
+
+
+def _find_title(blocks: list[TextBlock], bounds: BBox, body: float, options: PDFParseOptions, metadata: str) -> str:
+    title, group = _title_candidate(blocks, bounds, body, options, metadata)
+    if group:
+        _apply_merged_title(blocks, group)
     return title
+
+
+def _apply_merged_title(blocks: list[TextBlock], group: list[TextBlock]) -> None:
+    primary = group[0]
+    if len(group) > 1:
+        for extra in group[1:]:
+            primary.lines.extend(extra.lines)
+        primary.bbox = union_bbox([ln.bbox for ln in primary.lines])
+        remove_ids = {id(extra) for extra in group[1:]}
+        blocks[:] = [b for b in blocks if id(b) not in remove_ids]
+    primary.heading_level = 1
+
+
+def _first_page_front_matter_ids(blocks: list[TextBlock], body: float) -> set[int]:
+    """识别首页主标题上下方、首个正文章节（如 Abstract / Introduction）上方的作者与机构元数据块。"""
+    if not blocks:
+        return set()
+    anchor_block: TextBlock | None = None
+    for b in blocks:
+        if b.heading_level == 1:
+            continue
+        candidate = _block_heading_text(b)
+        if candidate is not None and (
+            _section_match(candidate, strong=True) is not None
+            or bool(_NUMBERED_HEADING.match(candidate))
+            or bool(_ROMAN_HEADING.match(candidate))
+        ):
+            anchor_block = b
+            break
+        if len(b.lines) >= 3 and is_prose_paragraph(b.raw_text):
+            anchor_block = b
+            break
+    if anchor_block is None:
+        return set()
+    bottom_ceil = anchor_block.bbox[1] + 2.0
+    front_ids: set[int] = set()
+    for b in blocks:
+        if b.heading_level == 1 or b is anchor_block:
+            continue
+        if b.bbox[3] <= bottom_ceil:
+            # 仅拦截首个正文章节上方的非散文短块（实验室抬头、作者、学校、邮箱、日期），不拦截真正的章节
+            if not is_prose_paragraph(b.raw_text) and median(ln.main_font_size for ln in b.lines) < 1.35 * body:
+                front_ids.add(id(b))
+    return front_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,30 +1210,57 @@ class PageSections:
     excluded: frozenset[int] = frozenset()
 
 
+def _is_table_header_cell(block: TextBlock, page_blocks: list[TextBlock], body: float) -> bool:
+    """识别表格左上角孤立的无编号表头单元格（如 'Method' | 'Params' | 'Acc'），避免误标为 ## 章节。"""
+    if len(block.lines) != 1:
+        return False
+    ln = block.lines[0]
+    if ln.main_font_size < 0.94 * body and not ln.is_bold:
+        return True
+    h = max(ln.visual_height, 1.0)
+    peers = sum(
+        1 for other in page_blocks
+        if other is not block
+        and any(
+            abs(oln.bbox[3] - ln.bbox[3]) <= 0.5 * h and oln.bbox[0] > ln.bbox[2] + 2.0
+            and abs(oln.main_font_size - ln.main_font_size) <= 1.2
+            and len(oln.text.strip()) <= 35
+            for oln in other.lines
+        )
+    )
+    # 同一水平行右侧紧邻至少 2 个短表头列（或 1 个同样式短列且自身字号未放大），判定为表格列头
+    return peers >= 2 or (peers == 1 and ln.main_font_size <= 1.05 * body)
+
+
 def format_sections(
     pages: list[list[TextBlock]], options: PDFParseOptions, metadata_title: str, first_bounds: BBox,
 ) -> tuple[str, list[PageSections]]:
-    heights = [median(line.font_sizes) for blocks in pages for block in blocks for line in block.lines]
+    heights = [line.main_font_size for blocks in pages for block in blocks for line in block.lines]
     body = median(heights) if heights else 1.0
     for blocks in pages:
+        blocks[:] = _merge_inline_section_numbers(blocks, body, first_bounds)
         blocks[:] = _split_at_headings(blocks, body, options.detect_headings)
+
+    title = _find_title(pages[0], first_bounds, body, options, metadata_title) if pages else metadata_title
+    front_matter = _first_page_front_matter_ids(pages[0], body) if pages else set()
 
     visual = {}
     if options.detect_headings:
         for blocks in pages:
             for block in blocks:
+                if block.is_table or block.heading_level == 1 or id(block) in front_matter:
+                    continue
                 candidate = _block_heading_text(block)
                 if candidate is None:
                     continue
                 max_len = 80 if len(block.lines) == 1 else 100
-                min_line_max = min(max(line.font_sizes) for line in block.lines)
-                level = _visual_level(candidate, min_line_max, body, max_len=max_len)
+                min_line_size = min(line.main_font_size for line in block.lines)
+                level = _visual_level(candidate, min_line_size, body, max_len=max_len)
                 if level:
                     visual[id(block)] = level
         if len(visual) > max(1, int(0.4 * len(heights))):
             visual.clear()
 
-    title = _find_title(pages[0], first_bounds, body, options, metadata_title)
     sections = []
     excluded_section: str | None = None
     appendix_context: str | None = None
@@ -754,18 +1269,35 @@ def format_sections(
         starts_excluded = excluded_section is not None
         skipped: set[int] = set()
         for block in blocks:
+            if block.is_table:
+                if excluded_section is not None:
+                    skipped.add(block.index)
+                continue
             if block.heading_level == 1:
                 if excluded_section is not None:
                     skipped.add(block.index)
                     title = metadata_title
                 continue
+            if id(block) in front_matter:
+                if excluded_section is not None:
+                    skipped.add(block.index)
+                continue
             candidate_text = _block_heading_text(block)
-            text = candidate_text if candidate_text is not None else block.text
+            text = candidate_text if candidate_text is not None else block.raw_text
             visual_level = visual.get(id(block), 0)
             match = _section_match(text, strong=block.is_bold or bool(visual_level)) if candidate_text is not None else None
+            if (
+                match is not None
+                and not match["number"]
+                and _section_key(match) not in (_REFERENCES | _APPENDICES | {"abstract", "摘要"})
+                and _is_table_header_cell(block, blocks, body)
+            ):
+                match = None
+                visual_level = 0
             valid_heading_text = (
                 candidate_text is not None and len(text) >= 4
-                and not _FIGURE_REFERENCE.match(text) and not is_table_caption(text) and "=" not in text
+                and not _FIGURE_REFERENCE.match(text) and not is_table_caption(text)
+                and not _is_non_heading_artifact(text)
                 and any(c.isalpha() for c in text)
             )
             numbered = _NUMBERED_HEADING.match(text) if valid_heading_text else None
@@ -775,11 +1307,18 @@ def format_sections(
                 else None
             )
             lettered = None
-            if appendix_context and options.detect_headings and candidate_text is not None:
+            if appendix_context and options.detect_headings and candidate_text is not None and not _is_non_heading_artifact(text):
                 candidate = _LETTERED_HEADING.match(text)
                 if candidate and (appendix_context == "appendix" or candidate["number"][0] == "A"):
                     numbered_letter = candidate["mark"] or "." in candidate["number"]
-                    if visual_level or (numbered_letter and block.is_bold):
+                    # 在附录或参考文献之后，兼容无点号的加粗字母附录标题（如 'A Extended Related Work'），但排除普通冠词文献标题
+                    bold_unmarked_a = (
+                        candidate["number"] == "A"
+                        and block.is_bold
+                        and len(text.split()) <= 8
+                        and not re.match(r"^A\s+(?:Survey|Study|Review|Method|Model|Framework|System|New|Novel|Simple|Fast|Deep|Large)\b", text)
+                    )
+                    if visual_level or (numbered_letter and block.is_bold) or bold_unmarked_a:
                         lettered = candidate
             bold_numbered = numbered and options.detect_headings and block.is_bold
             if appendix_context == "references" and not (match or lettered):
@@ -791,7 +1330,7 @@ def format_sections(
                 heading = lettered or match or numbered or structured_numbered
                 number = (heading["number"] or "") if heading else ""
                 section = _section_key(match) if match else ""
-                block_size = max(max(line.font_sizes) for line in block.lines)
+                block_size = max(line.main_font_size for line in block.lines)
                 if heading:
                     level = min(6, 2 + number.count("."))
                     if level == 2:
@@ -808,14 +1347,17 @@ def format_sections(
                     appendix_context = "references"
                 elif appendix:
                     appendix_context = "appendix"
-                if options.exclude_appendix and appendix:
-                    excluded_section = "appendix"
-                elif excluded_section != "appendix":
-                    if options.exclude_references and section in _REFERENCES:
-                        excluded_section = "references"
-                    elif appendix or (match and level == 2 and section not in _REFERENCES):
+                if section in _REFERENCES:
+                    excluded_section = "references" if options.exclude_references else None
+                elif appendix:
+                    excluded_section = "appendix" if options.exclude_appendix else None
+                elif excluded_section != "appendix" and match and level == 2:
+                    # 未标明附录的参考文献后章节沿用补充材料的过滤语义。
+                    if appendix_context == "references" and options.exclude_appendix:
+                        excluded_section = "appendix"
+                    else:
                         excluded_section = None
-                        appendix_context = "appendix" if appendix else None
+                        appendix_context = None
                 block.heading_level = level
             if excluded_section is not None:
                 skipped.add(block.index)

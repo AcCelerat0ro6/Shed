@@ -168,6 +168,24 @@ def _iou(a: BBox, b: BBox) -> float:
     return intersection / (_area(a) + _area(b) - intersection) if intersection else 0.0
 
 
+def anchor_embedded_images(images: list[PositionedImage], blocks: list[TextBlock]) -> list[PositionedImage]:
+    captions = [(block, block.lines[0]) for block in blocks if not block.is_table and FIGURE_CAPTION.match(block.lines[0].text)]
+    anchored = []
+    for image in images:
+        x0, _, x1, bottom = image.bbox
+        matches = []
+        for block, line in captions:
+            left, top, right, _ = line.bbox
+            overlap = min(x1, right) - max(x0, left)
+            gap = top - bottom
+            if 0 <= gap <= 3.5 * line.visual_height and overlap >= 0.65 * (right - left):
+                matches.append((gap, -overlap, block.index))
+        if matches:
+            image = replace(image, caption_block=min(matches)[2])
+        anchored.append(image)
+    return anchored
+
+
 def _expand(box: BBox, bounds: BBox, fraction: float, minimum: float = 0.0) -> BBox:
     x0, y0, x1, y1 = box
     dx, dy = max(minimum, (x1 - x0) * fraction), max(minimum, (y1 - y0) * fraction)
@@ -242,24 +260,32 @@ def _valid_figure_box(box: BBox, cap_top: float, bounds: BBox, options: PDFParse
 def extract_vector_figures(
     page: Page, blocks: Sequence[TextBlock], layout_lines: Sequence[TextLine], embedded: Sequence[PositionedImage],
     options: PDFParseOptions, *, clusters: Sequence[BBox], labels: Mapping[int, list[TextLine]],
-    two_columns: bool, in_scope: Callable[[BBox], bool],
+    two_columns: bool, in_scope: Callable[[BBox], bool], rotated_figures: Mapping[int, BBox],
+    panel_figures: Mapping[int, tuple[BBox, tuple[BBox, ...]]],
 ) -> list[PositionedImage]:
     captions = sorted(
-        ((block.lines[0], block) for block in blocks if FIGURE_CAPTION.match(block.lines[0].text)),
+        ((block.lines[0], block) for block in blocks if not block.is_table and FIGURE_CAPTION.match(block.lines[0].text)),
         key=lambda entry: (entry[0].bbox[1], entry[0].bbox[0]),
     )
     if not captions:
         return []
 
     bounds = tuple(pdf_backend.page_bounds(page))
-    lines = sorted(layout_lines, key=lambda line: (line.bbox[1], line.bbox[0]))
+    tables = [block.bbox for block in blocks if block.is_table]
+    lines = sorted(
+        (line for line in layout_lines if not any(_area(_intersection(line.bbox, table)) > 0 for table in tables)),
+        key=lambda line: (line.bbox[1], line.bbox[0]),
+    )
+    anchored = {item.caption_block for item in embedded}
     results = []
     for ordinal, (caption, block) in enumerate(captions, 1):
+        fixed_box = rotated_figures.get(id(caption))
+        if (panel_region := panel_figures.get(id(caption))) and _valid_figure_box(panel_region[0], caption.bbox[1], bounds, options):
+            fixed_box = panel_region[0]
         geometry = figure_region(caption, blocks, bounds, two_columns, clusters, options)
         left, _, right, cap_top = geometry.window
         region = (left, geometry.drawing_floor, right, cap_top)
-        box = _valid_figure_box(geometry.vector_box, cap_top, bounds, options) if geometry.vector_box else None
-        clip_bottom = bounds[3]
+        box = fixed_box or (_valid_figure_box(geometry.vector_box, cap_top, bounds, options) if geometry.vector_box else None)
         if box is not None and (figure_labels := labels.get(id(caption))):
             label_boxes = [line.bbox for line in figure_labels if line.bbox[3] >= box[1]]
             if label_boxes:
@@ -267,10 +293,10 @@ def extract_vector_figures(
                 expanded = _intersection(union_bbox([box, *label_boxes]), region)
                 valid = _valid_figure_box(expanded, cap_top, bounds, options)
                 if valid is not None:
-                    if valid[3] > box[3]:
-                        clip_bottom = cap_top
                     box = valid
         if box is None:
+            if block.index in anchored:
+                continue
             fallback = _bbox_above_caption(lines, caption, bounds, region, options.max_figure_height_ratio)
             if fallback is not None:
                 box = _valid_figure_box(fallback, cap_top, bounds, options)
@@ -281,8 +307,8 @@ def extract_vector_figures(
             region = geometry.window
         if box is None:
             continue
-        clip = _expand(box, (left, region[1], right, clip_bottom), 0.06)
-        if not in_scope(clip):
+        clip = fixed_box or _expand(box, (left, region[1], right, cap_top), 0.06)
+        if any(_area(_intersection(clip, table)) > 2 for table in tables) or not in_scope(clip):
             continue
         if any(max(_iou(box, item.bbox), _iou(clip, item.bbox)) > 0.6 for item in embedded):
             continue

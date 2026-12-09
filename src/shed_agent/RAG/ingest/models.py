@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..search import SourceLocator
+from ..settings import PDFParserBackend
 
 BBox = tuple[float, float, float, float]
 
@@ -51,7 +53,25 @@ class PDFParseOptions:
     max_chart_area_ratio: float = 0.42
     max_figure_height_ratio: float = 0.38
 
+    # 解析后端分支开关：None 表示读取环境变量/默认配置（默认主力为 "mineru"），显式传 "pymupdf" 可切回本地引擎
+    parser: PDFParserBackend | None = None
+    mineru_api_token: str | None = field(default=None, repr=False)
+    mineru_base_url: str | None = None
+    mineru_model_version: str | None = None
+    mineru_language: str | None = None
+    mineru_enable_formula: bool = True
+    mineru_enable_table: bool = True
+    mineru_poll_interval_sec: float | None = None
+    mineru_timeout_sec: float | None = None
+    mineru_env_file: str | Path | None = None
+
     def __post_init__(self) -> None:
+        if self.parser is not None and self.parser not in ("mineru", "pymupdf"):
+            raise ValueError("parser must be 'mineru' or 'pymupdf'")
+        if self.mineru_poll_interval_sec is not None and self.mineru_poll_interval_sec <= 0:
+            raise ValueError("mineru_poll_interval_sec must be positive")
+        if self.mineru_timeout_sec is not None and self.mineru_timeout_sec <= 0:
+            raise ValueError("mineru_timeout_sec must be positive")
         if min(self.render_dpi, self.render_max_edge, self.embed_min_pixels) <= 0:
             raise ValueError("render DPI, maximum edge and minimum embedded-image size must be positive")
         if not 1 <= self.jpeg_quality <= 95:

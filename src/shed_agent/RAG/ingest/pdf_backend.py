@@ -8,20 +8,46 @@ import re
 from collections import defaultdict, deque
 from math import isfinite
 from statistics import median
+from urllib.parse import urlsplit
 
 import pymupdf
 from PIL import Image
 
 from .models import BBox, EmptyPDFError, EncryptedPDFError, PDFParseError, PDFParseOptions
 from .source_remap import normalize_bbox
-from .text_cleaner import TextBlock, TextLine, sanitize_block_text, union_bbox
+from .text_cleaner import TextBlock, TextLine, TextRun, sanitize_block_text, union_bbox
 
 logger = logging.getLogger(__name__)
 _BOLD_FONT = re.compile(r"(?:bold|black|heavy|demi|semibold|(?:^|[-+_])medi(?:um)?(?=$|[-+_0-9])|cmbx|cmbsy)", re.I)
+_WEB_URI = re.compile(r"https?://[^\s\x00-\x1f\x7f<>`\\]+\Z", re.I)
 
 
 def _is_bold_span(span: dict) -> bool:
     return bool(span["flags"] & 16) or bool(_BOLD_FONT.search(span.get("font") or ""))
+
+
+def annotated_web_links(page: pymupdf.Page) -> dict[str, tuple[BBox, ...]]:
+    """Return web link annotations in the same coordinates as the extracted text."""
+    try:
+        links = page.get_links()
+    except (RuntimeError, ValueError):
+        logger.debug("cannot read PDF links on page %s", page.number + 1, exc_info=True)
+        return {}
+    bounds = page_bounds(page)
+    results: dict[str, list[BBox]] = defaultdict(list)
+    for link in links:
+        uri = link.get("uri")
+        if link.get("kind") != pymupdf.LINK_URI or not isinstance(uri, str) or not _WEB_URI.fullmatch(uri):
+            continue
+        try:
+            if not urlsplit(uri).hostname:
+                continue
+        except ValueError:
+            continue
+        rect = (link["from"] * page.derotation_matrix) & bounds
+        if not rect.is_empty:
+            results[uri].append(tuple(rect))
+    return {uri: tuple(rects) for uri, rects in results.items()}
 
 
 def open_pdf(data: bytes) -> pymupdf.Document:
@@ -207,6 +233,70 @@ def _white_span_has_dark_background(
         return sum(patch.histogram()[:200]) >= patch.width * patch.height * 0.18
 
 
+_RAISED_DIGITS = str.maketrans("0123456789+-−", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻")
+_LOWERED_DIGITS = str.maketrans("0123456789+-−", "₀₁₂₃₄₅₆₇₈₉₊₋₋")
+
+
+def _positioned_digits(text: str, span: dict, base: dict | None) -> str:
+    if base is None or not text or not any(c.isdigit() for c in text) or any(ord(c) not in _RAISED_DIGITS for c in text):
+        return text
+    size = base["size"]
+    dx = span["bbox"][0] - base["bbox"][2]
+    dy = span["origin"][1] - base["origin"][1]
+    if span["size"] >= 0.86 * size or not -0.23 * size <= dx <= 0.2 * size:
+        return text
+    if -0.65 * size <= dy <= -0.2 * size:
+        return text.translate(_RAISED_DIGITS)
+    if 0.15 * size <= dy <= 0.55 * size:
+        return text.translate(_LOWERED_DIGITS)
+    return text
+
+
+def _reflow_word_spaces(text: str, glyphs: list[tuple[dict, float]]) -> str:
+    """Correct strong spacing outliers in one visible Latin prose line."""
+    if (
+        len(glyphs) != len(text) or len(text.split()) < 5 or len(text) < 26
+        or not any(c.isspace() for c in text) or re.search(r"[@_=<>/\\]|[^\x00-\x7f]", text)
+        or re.search(r"\S-\s+\S", text)
+    ):
+        return text
+    letters = [
+        (i, char, size) for i, (char, size) in enumerate(glyphs)
+        if len(char["c"]) == 1 and char["c"].isalpha()
+    ]
+    if len(letters) < 2:
+        return text
+    result = list(text)
+    for (i, left, size), (j, right, next_size) in zip(letters, letters[1:]):
+        if abs(size - next_size) > 0.08 * size or abs(left["origin"][1] - right["origin"][1]) > 0.10 * size:
+            continue
+        gap = right["bbox"][0] - left["bbox"][2]
+        if j == i + 1 and 0.34 * size <= gap <= 0.85 * size:
+            result[j] = " " + result[j]
+        elif j == i + 2 and text[i + 1] == " " and -0.20 * size <= gap <= 0.08 * size:
+            space = glyphs[i + 1][0]["bbox"]
+            if 0 <= space[2] - space[0] <= 0.12 * size:
+                result[i + 1] = ""
+    result_text = "".join(result)
+    if result_text != text:
+        return result_text
+
+    words = [
+        (glyphs[word.start()][0]["bbox"][0], glyphs[word.end() - 1][0]["bbox"][2], word[0])
+        for word in re.finditer(r"\S+", text)
+    ]
+    if all(left[0] <= right[0] for left, right in zip(words, words[1:])):
+        return text
+    font = median(size for _, size in glyphs)
+    baselines = [char["origin"][1] for char, _ in glyphs if not char["c"].isspace()]
+    visual = sorted(words, key=lambda word: word[0])
+    if max(baselines) - min(baselines) <= 0.12 * font and all(
+        0.08 * font <= right[0] - left[1] <= 1.2 * font for left, right in zip(visual, visual[1:])
+    ):
+        return " ".join(word[2] for word in visual)
+    return text
+
+
 def extract_visible_blocks(page: pymupdf.Page, options: PDFParseOptions) -> tuple[list[TextBlock], float | None]:
     bounds = page_bounds(page)
     blocks = page.get_text("rawdict", clip=bounds, flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
@@ -230,8 +320,16 @@ def extract_visible_blocks(page: pymupdf.Page, options: PDFParseOptions) -> tupl
             continue
         lines = []
         for line in block["lines"]:
+            horizontal = abs(line["dir"][0]) >= abs(line["dir"][1])
             texts, boxes, sizes, heights, axis_ticks = [], [], [], [], []
-            bold = False
+            # 按非空白字符统计粗体占比与主导字号，防止段首单个加粗词或公式大算子带偏整行样式
+            bold_chars = total_chars = 0
+            weighted_sizes: list[float] = []
+            alpha_chars: list[tuple[str, float]] = []
+            base = None
+            baseline_span = None
+            runs = []
+            glyphs: list[tuple[dict, float]] = []
             for span in line["spans"]:
                 rect = pymupdf.Rect(span["bbox"])
                 clipped = rect & bounds
@@ -262,25 +360,54 @@ def extract_visible_blocks(page: pymupdf.Page, options: PDFParseOptions) -> tupl
                             continue
                 chars = span["chars"]
                 span_text = "".join(char["c"] for char in chars)
-                texts.append(span_text)
+                positioned = _positioned_digits(span_text, span, base) if horizontal else span_text
+                texts.append(positioned)
+                if horizontal and line["dir"][0] > 0:
+                    glyphs.extend((char, span["size"]) for char in chars)
                 if span_text.strip():
+                    if horizontal:
+                        ink = [char for char in chars if not char["c"].isspace()]
+                        ink_box = pymupdf.Rect(union_bbox([tuple(char["bbox"]) for char in ink])) & bounds
+                        run_box = clipped if ink_box.is_empty else ink_box
+                        runs.append(TextRun(span_text, tuple(run_box), ink[0]["origin"][1], span["size"]))
+                    if positioned == span_text:
+                        base = span
+                    if baseline_span is None or span["size"] > baseline_span["size"]:
+                        baseline_span = span
                     boxes.append(tuple(clipped))
                     sizes.append(span["size"])
-                    bold |= _is_bold_span(span)
-                    horizontal = abs(line["dir"][0]) >= abs(line["dir"][1])
+                    span_bold = _is_bold_span(span)
                     for char in chars:
                         if char["c"].isspace():
                             continue
+                        total_chars += 1
+                        if span_bold:
+                            bold_chars += 1
+                        weighted_sizes.append(span["size"])
+                        if char["c"].isalpha():
+                            alpha_chars.append((char["c"], span["size"]))
                         box = pymupdf.Rect(char["bbox"]) & bounds
                         if not box.is_empty:
                             heights.append(box.height if horizontal else box.width)
                             if options.render_vector_figures and char["c"] in "0123456789.%()-":
                                 axis_ticks.append(tuple(box))
             text = sanitize_block_text(
-                "".join(texts), normalize_nfkc=options.normalize_nfkc, preserve_trailing_soft_hyphen=True,
+                _reflow_word_spaces("".join(texts), glyphs), normalize_nfkc=options.normalize_nfkc,
+                preserve_trailing_soft_hyphen=True,
             ).strip()
             if text and boxes:
-                lines.append(TextLine(text, union_bbox(boxes), tuple(sizes), bold, median(heights) if heights else None, tuple(axis_ticks)))
+                bold = total_chars > 0 and (bold_chars / total_chars) >= 0.65
+                # LaTeX Small-Caps (\scshape) 标题的词首大写字号为真实标题字号，其余小型大写字母约为 0.8 倍
+                if alpha_chars and all(ch.isupper() for ch, _ in alpha_chars if "A" <= ch.upper() <= "Z") and any("A" <= ch <= "Z" for ch, _ in alpha_chars):
+                    dominant_size = max(sz for ch, sz in alpha_chars if "A" <= ch <= "Z")
+                else:
+                    dominant_size = median(weighted_sizes) if weighted_sizes else None
+                lines.append(TextLine(
+                    text, union_bbox(boxes), tuple(sizes), bold,
+                    median(heights) if heights else None, tuple(axis_ticks), dominant_size, vertical=not horizontal,
+                    baseline=baseline_span["origin"][1] if horizontal and baseline_span is not None else None,
+                    runs=tuple(runs),
+                ))
         if not lines:
             continue
         bbox = union_bbox([line.bbox for line in lines])
@@ -371,3 +498,38 @@ def drawing_clusters(page: pymupdf.Page) -> tuple[BBox, ...]:
     except Exception:
         logger.debug("cannot cluster PDF drawings on page %s", page.number + 1, exc_info=True)
         return ()
+
+
+def spanning_rules(page: pymupdf.Page, bounds: BBox, options: PDFParseOptions) -> tuple[BBox, ...]:
+    """提取跨越页面中轴线的独立水平细线（如 LaTeX 通栏三线表的 toprule/midrule/bottomrule）。"""
+    width = bounds[2] - bounds[0]
+    height = bounds[3] - bounds[1]
+    if width <= 0 or height <= 0:
+        return ()
+    mid_x = (bounds[0] + bounds[2]) / 2
+    min_width = options.full_width_min_ratio * width
+    page_rect = pymupdf.Rect(bounds)
+    rules: list[BBox] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        logger.debug("cannot inspect PDF drawings for table rules on page %s", page.number + 1, exc_info=True)
+        return ()
+    for item in drawings:
+        raw_rect = item.get("rect")
+        if raw_rect is None:
+            continue
+        rect = pymupdf.Rect(raw_rect)
+        if rect.y0 == rect.y1 and item.get("width"):
+            half_stroke = item["width"] / 2
+            rect.y0 -= half_stroke
+            rect.y1 += half_stroke
+        rect &= page_rect
+        if rect.is_empty or rect.height > 4.0 or rect.width < min_width:
+            continue
+        # 排除紧贴页眉页脚边缘的装饰横线
+        if rect.y1 <= bounds[1] + 0.06 * height or rect.y0 >= bounds[3] - 0.06 * height:
+            continue
+        if rect.x0 <= mid_x - 20.0 and rect.x1 >= mid_x + 20.0:
+            rules.append(tuple(rect))
+    return tuple(rules)
