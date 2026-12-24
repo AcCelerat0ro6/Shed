@@ -1,4 +1,14 @@
-"""WeKnora's two-stage embedded image filter and caption-anchored figure crops."""
+"""本地 PyMuPDF 路径的嵌入式位图两阶段筛选与图注锚定矢量图表裁剪模块。
+
+学术论文 PDF 中既包含嵌入式位图（实验截图、定性视觉对比图），也包含大量由矢量绘图指令
+绘制的折线图、架构框图与多子图面板，同时还夹杂着每页重复出现的会议页眉 Logo 与微小装饰图标。
+本模块负责：
+1. **两阶段嵌入式位图提取（``extract_embedded_images`` / ``select_embedded_images``）**：
+   先全篇扫描候选并统计内容哈希跨页频次，过滤过小图标与重复页眉/水印图，再按上限导出选中图片；
+2. **图注锚定（``anchor_embedded_images``）**：将嵌入式位图就近绑定至其下方的 ``Figure/图`` 图注块；
+3. **矢量图表裁剪渲染（``extract_vector_figures``）**：综合绘图聚类、旋转标签、多子图面板与
+   坐标轴刻度回退策略定位矢量图区域，规避表格与已提取位图重叠后裁剪渲染为 JPEG。
+"""
 
 from __future__ import annotations
 
@@ -31,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class EmbeddedCandidate:
+    """第一阶段扫描收集的 PDF 嵌入式位图候选元数据（不含解码后像素字节）。"""
+
     page: int
     xref: int
     bbox: BBox
@@ -43,62 +55,24 @@ class EmbeddedCandidate:
 
 @dataclass(frozen=True, slots=True)
 class PositionedImage:
+    """已定位至页面未旋转裁剪坐标、可选关联图注块索引的提取图片包装。"""
+
     image: ExtractedImage
     bbox: BBox
     caption_block: int | None = None
 
 
-def _below_minimum(width: int, height: int, ratio: float, options: PDFParseOptions) -> bool:
-    return ratio < options.embed_min_area_ratio or min(width, height) < options.embed_min_pixels
-
-
-def select_embedded_images(
-    candidates: Sequence[EmbeddedCandidate], num_text_pages: int, options: PDFParseOptions,
-) -> list[EmbeddedCandidate]:
-    hash_pages: dict[str, set[int]] = defaultdict(set)
-    for item in candidates:
-        hash_pages[item.digest].add(item.page)
-    fraction = Decimal(str(options.embed_repeat_page_frac))
-    threshold = max(2, int((fraction * num_text_pages).to_integral_value(rounding=ROUND_CEILING)))
-    banned = {digest for digest, pages in hash_pages.items() if len(pages) >= threshold}
-
-    kept = []
-    seen = set()
-    for item in candidates:
-        if len(kept) >= options.embed_max_images:
-            break
-        if _below_minimum(item.width, item.height, item.area_ratio, options) or item.digest in banned:
-            continue
-        key = (item.page, item.digest)
-        if key in seen:
-            continue
-        seen.add(key)
-        kept.append(item)
-    return kept
-
-
-def _embedded_content_hash(doc: Document, xref: int, image_digest: bytes) -> str:
-    if not xref:
-        # Inline images have no xref. MuPDF supplies a digest of their decoded pixels.
-        return sha256(image_digest).hexdigest()
-    extracted = doc.extract_image(xref)
-    if extracted is None:
-        return sha256(image_digest).hexdigest()
-    digest = sha256(extracted["image"])
-    mask_xref = pdf_backend.embedded_mask_xref(doc, xref)
-    if mask_xref:
-        mask = doc.extract_image(mask_xref)
-        if mask:
-            digest.update(sha256(mask["image"]).digest())
-    return digest.hexdigest()
-
-
 def extract_embedded_images(
     doc: Document, text_pages: Mapping[int, Callable[[BBox], bool]], options: PDFParseOptions,
 ) -> dict[int, list[PositionedImage]]:
+    """执行两阶段嵌入式位图提取：先全篇去重筛选，再仅解码导出通过筛选的位图。
+
+    仅扫描处于保留章节范围内（由 ``text_pages[page_num](bbox)`` 判定）的文本页，
+    确保被裁剪掉的参考文献或附录区域图片不占用篇级配额，也不干扰重复页眉统计。
+    """
     if not options.embed_max_images:
         return {}
-    # Stage 1: only candidates and xref hashes survive the document scan.
+    # 第一阶段：仅保留候选几何与内容哈希，避免对最终会被过滤掉的重复/微小图像执行完整像素导出。
     candidates = []
     hashes: dict[int, str | None] = {}
     for number, in_scope in text_pages.items():
@@ -126,7 +100,7 @@ def extract_embedded_images(
                     info.get("placement_number") if not xref else None,
                 ))
 
-    # Stage 2: reopen and export only selected images, then sort by page position.
+    # 第二阶段：仅对筛选通过的候选执行 JPEG 编码导出，并在每页内按自上而下位置排序。
     result: dict[int, list[PositionedImage]] = defaultdict(list)
     per_page: Counter[int] = Counter()
     selected = select_embedded_images(candidates, len(text_pages), replace(options, embed_max_images=len(candidates)))
@@ -155,20 +129,34 @@ def extract_embedded_images(
     return dict(result)
 
 
-def _area(box: BBox) -> float:
-    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+def select_embedded_images(
+    candidates: Sequence[EmbeddedCandidate], num_text_pages: int, options: PDFParseOptions,
+) -> list[EmbeddedCandidate]:
+    """过滤小于最小尺寸/面积比、跨页重复出现（页眉徽标/水印）及同页重复的位图候选。"""
+    hash_pages: dict[str, set[int]] = defaultdict(set)
+    for item in candidates:
+        hash_pages[item.digest].add(item.page)
+    fraction = Decimal(str(options.embed_repeat_page_frac))
+    threshold = max(2, int((fraction * num_text_pages).to_integral_value(rounding=ROUND_CEILING)))
+    banned = {digest for digest, pages in hash_pages.items() if len(pages) >= threshold}
 
-
-def _intersection(a: BBox, b: BBox) -> BBox:
-    return max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
-
-
-def _iou(a: BBox, b: BBox) -> float:
-    intersection = _area(_intersection(a, b))
-    return intersection / (_area(a) + _area(b) - intersection) if intersection else 0.0
+    kept = []
+    seen = set()
+    for item in candidates:
+        if len(kept) >= options.embed_max_images:
+            break
+        if _below_minimum(item.width, item.height, item.area_ratio, options) or item.digest in banned:
+            continue
+        key = (item.page, item.digest)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(item)
+    return kept
 
 
 def anchor_embedded_images(images: list[PositionedImage], blocks: list[TextBlock]) -> list[PositionedImage]:
+    """为每张嵌入式位图寻找其下方水平重叠且距离最近的 ``Figure/图`` 图注块并绑定索引。"""
     captions = [(block, block.lines[0]) for block in blocks if not block.is_table and FIGURE_CAPTION.match(block.lines[0].text)]
     anchored = []
     for image in images:
@@ -186,16 +174,103 @@ def anchor_embedded_images(images: list[PositionedImage], blocks: list[TextBlock
     return anchored
 
 
-def _expand(box: BBox, bounds: BBox, fraction: float, minimum: float = 0.0) -> BBox:
-    x0, y0, x1, y1 = box
-    dx, dy = max(minimum, (x1 - x0) * fraction), max(minimum, (y1 - y0) * fraction)
-    return _intersection((x0 - dx, y0 - dy, x1 + dx, y1 + dy), bounds)
+def extract_vector_figures(
+    page: Page, blocks: Sequence[TextBlock], layout_lines: Sequence[TextLine], embedded: Sequence[PositionedImage],
+    options: PDFParseOptions, *, clusters: Sequence[BBox], labels: Mapping[int, list[TextLine]],
+    two_columns: bool, in_scope: Callable[[BBox], bool], rotated_figures: Mapping[int, BBox],
+    panel_figures: Mapping[int, tuple[BBox, tuple[BBox, ...]]],
+) -> list[PositionedImage]:
+    """以页面图注为锚点定位并裁剪渲染矢量图表（支持多子图面板、旋转标签与坐标轴刻度回退）。"""
+    captions = sorted(
+        ((block.lines[0], block) for block in blocks if not block.is_table and FIGURE_CAPTION.match(block.lines[0].text)),
+        key=lambda entry: (entry[0].bbox[1], entry[0].bbox[0]),
+    )
+    if not captions:
+        return []
+
+    bounds = tuple(pdf_backend.page_bounds(page))
+    tables = [block.bbox for block in blocks if block.is_table]
+    lines = sorted(
+        (line for line in layout_lines if not any(_area(_intersection(line.bbox, table)) > 0 for table in tables)),
+        key=lambda line: (line.bbox[1], line.bbox[0]),
+    )
+    anchored = {item.caption_block for item in embedded}
+    results = []
+    for ordinal, (caption, block) in enumerate(captions, 1):
+        fixed_box = rotated_figures.get(id(caption))
+        if (panel_region := panel_figures.get(id(caption))) and _valid_figure_box(panel_region[0], caption.bbox[1], bounds, options):
+            fixed_box = panel_region[0]
+        geometry = figure_region(caption, blocks, bounds, two_columns, clusters, options)
+        left, _, right, cap_top = geometry.window
+        region = (left, geometry.drawing_floor, right, cap_top)
+        box = fixed_box or (_valid_figure_box(geometry.vector_box, cap_top, bounds, options) if geometry.vector_box else None)
+        if box is not None and (figure_labels := labels.get(id(caption))):
+            label_boxes = [line.bbox for line in figure_labels if line.bbox[3] >= box[1]]
+            if label_boxes:
+                # 扩大裁剪框以囊括已从 Markdown 正文中剥离的图内短标签，保证图表可读性完整。
+                expanded = _intersection(union_bbox([box, *label_boxes]), region)
+                valid = _valid_figure_box(expanded, cap_top, bounds, options)
+                if valid is not None:
+                    box = valid
+        if box is None:
+            if block.index in anchored:
+                continue
+            fallback = _bbox_above_caption(lines, caption, bounds, region, options.max_figure_height_ratio)
+            if fallback is not None:
+                box = _valid_figure_box(fallback, cap_top, bounds, options)
+                # 短行回扫已经为图内标签预留了上边距并准确停在正文段落处。
+                region = (left, fallback[1], right, cap_top)
+        if box is None:
+            box = _chart_region_bbox(lines, geometry.window, bounds, options)
+            region = geometry.window
+        if box is None:
+            continue
+        clip = fixed_box or _expand(box, (left, region[1], right, cap_top), 0.06)
+        if any(_area(_intersection(clip, table)) > 2 for table in tables) or not in_scope(clip):
+            continue
+        if any(max(_iou(box, item.bbox), _iou(clip, item.bbox)) > 0.6 for item in embedded):
+            continue
+        try:
+            data = pdf_backend.render_jpeg(page, options, clip)
+        except Exception:
+            logger.debug("cannot render figure %s on PDF page %s", ordinal, page.number + 1, exc_info=True)
+            continue
+        number = page.number + 1
+        image = ExtractedImage(
+            ref_path=f"images/p{number}_fig{ordinal}.jpg", image_bytes=data, mime_type="image/jpeg",
+            sha256=sha256(data).hexdigest(), page=number, bbox=pdf_backend.displayed_bbox(page, clip),
+            image_source_type="pdf_vector_figure", caption_hint=caption.text,
+        )
+        results.append(PositionedImage(image, clip, block.index))
+    return results
+
+
+def _embedded_content_hash(doc: Document, xref: int, image_digest: bytes) -> str:
+    """计算嵌入式位图连同其软蒙版（SMask/Mask）的综合 SHA-256 哈希用于跨页去重。"""
+    if not xref:
+        # 行内图像无独立 xref，直接使用 MuPDF 提供的解码像素摘要。
+        return sha256(image_digest).hexdigest()
+    extracted = doc.extract_image(xref)
+    if extracted is None:
+        return sha256(image_digest).hexdigest()
+    digest = sha256(extracted["image"])
+    mask_xref = pdf_backend.embedded_mask_xref(doc, xref)
+    if mask_xref:
+        mask = doc.extract_image(mask_xref)
+        if mask:
+            digest.update(sha256(mask["image"]).digest())
+    return digest.hexdigest()
+
+
+def _below_minimum(width: int, height: int, ratio: float, options: PDFParseOptions) -> bool:
+    """判断位图面积占比或短边像素是否低于配置允许的最小入库阈值。"""
+    return ratio < options.embed_min_area_ratio or min(width, height) < options.embed_min_pixels
 
 
 def _bbox_above_caption(
     lines: Sequence[TextLine], caption: TextLine, bounds: BBox, region: BBox, max_height_ratio: float,
 ) -> BBox | None:
-    """WeKnora's short-line scan, translated from bottom-left to top-left geometry."""
+    """第一级矢量图回退策略：自图注向上回扫连续图内短标签行以反推图表外包框。"""
     left, band_top, right, _ = region
     page_height = bounds[3] - bounds[1]
     x0, cap_top, x1, _ = caption.bbox
@@ -233,7 +308,7 @@ def _bbox_above_caption(
 def _chart_region_bbox(
     lines: Sequence[TextLine], region: BBox, bounds: BBox, options: PDFParseOptions,
 ) -> BBox | None:
-    """WeKnora's second fallback: enclose at least 18 nearby axis characters."""
+    """第二级矢量图回退策略：在图注上方窗口内聚集至少 18 个坐标轴数字刻度字形求外包框。"""
     ticks = [
         box for line in lines if is_chart_debris_line(line.text) for box in line.axis_ticks
         if region[0] <= (box[0] + box[2]) / 2 <= region[2] and region[1] <= box[1] and box[3] <= region[3]
@@ -248,6 +323,7 @@ def _chart_region_bbox(
 
 
 def _valid_figure_box(box: BBox, cap_top: float, bounds: BBox, options: PDFParseOptions) -> BBox | None:
+    """将候选图表框裁剪至图注上方合法高度及页面边界内，并校验面积占比处于合理范围。"""
     height = (bounds[3] - bounds[1]) * options.max_figure_height_ratio
     x0, y0, x1, y1 = box
     box = _intersection((x0, max(y0, cap_top - height), x1, min(y1, cap_top)), bounds)
@@ -257,71 +333,24 @@ def _valid_figure_box(box: BBox, cap_top: float, bounds: BBox, options: PDFParse
     return box
 
 
-def extract_vector_figures(
-    page: Page, blocks: Sequence[TextBlock], layout_lines: Sequence[TextLine], embedded: Sequence[PositionedImage],
-    options: PDFParseOptions, *, clusters: Sequence[BBox], labels: Mapping[int, list[TextLine]],
-    two_columns: bool, in_scope: Callable[[BBox], bool], rotated_figures: Mapping[int, BBox],
-    panel_figures: Mapping[int, tuple[BBox, tuple[BBox, ...]]],
-) -> list[PositionedImage]:
-    captions = sorted(
-        ((block.lines[0], block) for block in blocks if not block.is_table and FIGURE_CAPTION.match(block.lines[0].text)),
-        key=lambda entry: (entry[0].bbox[1], entry[0].bbox[0]),
-    )
-    if not captions:
-        return []
+def _expand(box: BBox, bounds: BBox, fraction: float, minimum: float = 0.0) -> BBox:
+    """按给定比例与最小边距向外扩展矩形框并限制在允许边界 ``bounds`` 内。"""
+    x0, y0, x1, y1 = box
+    dx, dy = max(minimum, (x1 - x0) * fraction), max(minimum, (y1 - y0) * fraction)
+    return _intersection((x0 - dx, y0 - dy, x1 + dx, y1 + dy), bounds)
 
-    bounds = tuple(pdf_backend.page_bounds(page))
-    tables = [block.bbox for block in blocks if block.is_table]
-    lines = sorted(
-        (line for line in layout_lines if not any(_area(_intersection(line.bbox, table)) > 0 for table in tables)),
-        key=lambda line: (line.bbox[1], line.bbox[0]),
-    )
-    anchored = {item.caption_block for item in embedded}
-    results = []
-    for ordinal, (caption, block) in enumerate(captions, 1):
-        fixed_box = rotated_figures.get(id(caption))
-        if (panel_region := panel_figures.get(id(caption))) and _valid_figure_box(panel_region[0], caption.bbox[1], bounds, options):
-            fixed_box = panel_region[0]
-        geometry = figure_region(caption, blocks, bounds, two_columns, clusters, options)
-        left, _, right, cap_top = geometry.window
-        region = (left, geometry.drawing_floor, right, cap_top)
-        box = fixed_box or (_valid_figure_box(geometry.vector_box, cap_top, bounds, options) if geometry.vector_box else None)
-        if box is not None and (figure_labels := labels.get(id(caption))):
-            label_boxes = [line.bbox for line in figure_labels if line.bbox[3] >= box[1]]
-            if label_boxes:
-                # Keep the labels stripped from Markdown visible in the figure.
-                expanded = _intersection(union_bbox([box, *label_boxes]), region)
-                valid = _valid_figure_box(expanded, cap_top, bounds, options)
-                if valid is not None:
-                    box = valid
-        if box is None:
-            if block.index in anchored:
-                continue
-            fallback = _bbox_above_caption(lines, caption, bounds, region, options.max_figure_height_ratio)
-            if fallback is not None:
-                box = _valid_figure_box(fallback, cap_top, bounds, options)
-                # The line scan already added room above labels and stopped at prose.
-                region = (left, fallback[1], right, cap_top)
-        if box is None:
-            box = _chart_region_bbox(lines, geometry.window, bounds, options)
-            region = geometry.window
-        if box is None:
-            continue
-        clip = fixed_box or _expand(box, (left, region[1], right, cap_top), 0.06)
-        if any(_area(_intersection(clip, table)) > 2 for table in tables) or not in_scope(clip):
-            continue
-        if any(max(_iou(box, item.bbox), _iou(clip, item.bbox)) > 0.6 for item in embedded):
-            continue
-        try:
-            data = pdf_backend.render_jpeg(page, options, clip)
-        except Exception:
-            logger.debug("cannot render figure %s on PDF page %s", ordinal, page.number + 1, exc_info=True)
-            continue
-        number = page.number + 1
-        image = ExtractedImage(
-            ref_path=f"images/p{number}_fig{ordinal}.jpg", image_bytes=data, mime_type="image/jpeg",
-            sha256=sha256(data).hexdigest(), page=number, bbox=pdf_backend.displayed_bbox(page, clip),
-            image_source_type="pdf_vector_figure", caption_hint=caption.text,
-        )
-        results.append(PositionedImage(image, clip, block.index))
-    return results
+
+def _iou(a: BBox, b: BBox) -> float:
+    """计算两个轴对齐边界框的交并比（IoU）。"""
+    intersection = _area(_intersection(a, b))
+    return intersection / (_area(a) + _area(b) - intersection) if intersection else 0.0
+
+
+def _intersection(a: BBox, b: BBox) -> BBox:
+    """计算两个轴对齐边界框的交集矩形。"""
+    return max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+
+
+def _area(box: BBox) -> float:
+    """计算轴对齐矩形面积（空或反转矩形返回 0.0）。"""
+    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])

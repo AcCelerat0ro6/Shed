@@ -1,4 +1,13 @@
-"""MinerU 云端高精度 PDF 解析后端，输出标准 PreparedPDFDocument 契约。"""
+"""MinerU 云端 API v4 高精度 PDF 解析后端模块。
+
+作为文献深度调研助手的默认主力 PDF 解析引擎，本模块对接 MinerU 云端服务，
+专门处理复杂双栏学术论文、多行 LaTeX 块级公式、跨行跨列 HTML 表格与图表裁剪：
+1. 同步/异步全流程（``parse_pdf_mineru`` / ``parse_pdf_mineru_async``）：
+   申请预签名上传地址 -> 纯二进制 PUT 至 OSS（严禁附带冗余签名头）-> 轮询批次状态 -> 下载结果 ZIP；
+2. 产物标准化（``build_prepared_document_from_mineru_zip``）：
+   优先解析 ``*_content_list.json``（缺失时回退 ``full.md``），将 ``0~1000`` 坐标归一化至 ``[0, 1]``
+   写入 ``SourceLocator.bbox``，规范学术章节层级并支持参考文献/附录裁剪，落盘原件与 ``local://images/`` 图表，
+   对外输出与本地 PyMuPDF 引擎 100% 对齐的 ``PreparedPDFDocument`` 契约。"""
 
 from __future__ import annotations
 
@@ -10,17 +19,20 @@ import re
 import time
 import zipfile
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 from PIL import Image
 
 from ..retrieval.search import SourceLocator
 from ..settings import MinerUSettings, PDFParserBackend, PDFParserSettings
-from .inline_images import has_unresolved_inline_image
+from .image_validation import is_icon_image
+from .inline_images import has_unresolved_inline_image, without_code_literals
+from .markdown_image_scanner import HTML_IMAGE_SRC, scan_markdown_image_targets, split_markdown_image_target
 from .models import (
     BBox,
     ExtractedImage,
@@ -30,8 +42,9 @@ from .models import (
     SourceBlock,
     StoredImage,
 )
-from .source_remap import TextEdit, remap_source_blocks, rewrite_markdown
-from .storage import PDFInput, read_pdf_input, store_document
+from .source_index import build_source_index
+from .source_remap import TextEdit, remap_source_blocks, rewrite_markdown, rewritten_edit_starts
+from .storage import PDFInput, read_verified_pdf_input, store_document
 from .text_cleaner import (
     _APPENDICES,
     _DOTTED_HEADING,
@@ -43,31 +56,187 @@ from .text_cleaner import (
     _section_match,
 )
 
+
 logger = logging.getLogger(__name__)
 
-_SAFE_IMAGE_NAME = re.compile(r"^[a-zA-Z0-9_]+\.(?:jpg|png)\Z")
-_CONTROL_ARTIFACTS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\ud800-\udfff\ufeff\ufffe\uffff]")
-_MARKDOWN_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]\r\n]*)\]\((?P<path>[^)\r\n]+)\)")
-_IN_PROGRESS_STATES = frozenset({"waiting-file", "pending", "running", "converting"})
-_DECORATIVE_BLOCK_TYPES = frozenset({"header", "footer", "page_number", "aside_text", "page_footnote", "discarded"})
-_MAX_ZIP_EXPANDED_BYTES = 256 * 1024 * 1024
+
+class MinerUConfigurationError(PDFParseError):
+    """MinerU API Token 缺失或服务配置无效，重试同一配置无法恢复。"""
+
+
+class MinerUPollTimeout(PDFParseError):
+    """MinerU 批次任务轮询超过设定超时上限（区别于上游明确返回的解析失败）。"""
+
+
+class MinerUResourceLimit(PDFParseError):
+    """MinerU 结果压缩包解压体积超过安全资源上限。"""
+
+
+def parse_pdf_mineru(
+    source: PDFInput,
+    options: PDFParseOptions | None = None,
+    *,
+    file_hash: str | None = None,
+    storage_root: str | Path | None = None,
+    client: httpx.Client | None = None,
+) -> PreparedPDFDocument:
+    """通过 MinerU 云端 API v4 同步解析 PDF 文献并输出标准 ``PreparedPDFDocument``。"""
+    options = options or PDFParseOptions()
+    settings = resolve_mineru_settings(options)
+    data, digest, filename, local_page_count = _prepare_pdf_bytes(source, file_hash)
+    zip_bytes, batch_id = _download_mineru_zip_sync(data, filename, digest, options, settings, client=client)
+    return build_prepared_document_from_mineru_zip(
+        data,
+        digest,
+        zip_bytes,
+        options,
+        storage_root=storage_root,
+        batch_id=batch_id,
+        model_version=settings.model_version,
+        local_page_count=local_page_count,
+    )
+
+
+async def parse_pdf_mineru_async(
+    source: PDFInput,
+    options: PDFParseOptions | None = None,
+    *,
+    file_hash: str | None = None,
+    storage_root: str | Path | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> PreparedPDFDocument:
+    """通过 MinerU 云端 API v4 原生异步 HTTP 解析 PDF 文献并输出标准 ``PreparedPDFDocument``。"""
+    options = options or PDFParseOptions()
+    settings = resolve_mineru_settings(options)
+    data, digest, filename, local_page_count = await asyncio.to_thread(_prepare_pdf_bytes, source, file_hash)
+    zip_bytes, batch_id = await _download_mineru_zip_async(data, filename, digest, options, settings, client=client)
+    return await asyncio.to_thread(
+        build_prepared_document_from_mineru_zip,
+        data,
+        digest,
+        zip_bytes,
+        options,
+        storage_root=storage_root,
+        batch_id=batch_id,
+        model_version=settings.model_version,
+        local_page_count=local_page_count,
+    )
+
+
+def build_prepared_document_from_mineru_zip(
+    data: bytes,
+    digest: str,
+    zip_bytes: bytes,
+    options: PDFParseOptions,
+    *,
+    storage_root: str | Path | None = None,
+    batch_id: str = "",
+    model_version: str = "",
+    local_page_count: int | None = None,
+) -> PreparedPDFDocument:
+    """解压 MinerU 返回的 ZIP 结果包，装配标准 Markdown 与 ``SourceBlock`` 定位并原子落盘原件与图表。
+
+    优先采用 ``*_content_list.json`` 保留逐块页码与边界框；缺失时降级至 ``full.md``。
+    """
+    content_list, full_md, layout, zip_images = _read_mineru_zip(zip_bytes)
+    if options.doc_reader_mode:
+        # 走 DocReader 时 ZIP 图片在这里就会落盘，提前执行解析器附件的图标过滤。
+        # 独立 PDF 解析入口保持原有的全量导出约定。
+        zip_images = {name: raw for name, raw in zip_images.items() if not is_icon_image(raw)}
+    layout_pages = layout.get("pdf_info") if isinstance(layout, dict) else None
+    layout_page_count = len(layout_pages) if isinstance(layout_pages, list) else 0
+
+    if content_list:
+        parsed, title, source_blocks, image_refs, unique_images, max_page = _assemble_from_content_list(
+            content_list, zip_images, digest, options,
+        )
+        assembly_mode = "content_list"
+    elif full_md is not None:
+        if local_page_count is None:
+            try:
+                from .pdf_backend import open_pdf
+
+                with open_pdf(data) as pdf:
+                    local_page_count = pdf.page_count
+            except (ImportError, PDFParseError):
+                pass
+        parsed, title, source_blocks = _assemble_from_full_markdown(
+            full_md, digest, single_page=(local_page_count or layout_page_count) == 1,
+        )
+        image_refs, unique_images = [], {}
+        max_page = 0
+        assembly_mode = "full_md"
+    else:
+        raise PDFParseError("MinerU 结果压缩包中未找到 content_list.json 或 full.md")
+
+    page_count = local_page_count or layout_page_count or max_page
+    positions = _zip_references(parsed, source_blocks, image_refs, unique_images, zip_images)
+
+    with store_document(data, digest, list(unique_images.values()), storage_root) as (original_path, urls):
+        edits = [TextEdit(start, end, urls[image.ref_path]) for start, end, image in positions]
+        markdown = rewrite_markdown(parsed, edits)
+        if not options.doc_reader_mode and has_unresolved_inline_image(markdown):
+            raise PDFParseError("unresolved inline image base64 payload remains before chunking")
+        source_blocks = remap_source_blocks(source_blocks, edits)
+        images = [
+            StoredImage(
+                original_ref=image.ref_path,
+                serving_url=edit.replacement,
+                mime_type=image.mime_type,
+                sha256=image.sha256,
+                image_source_type=image.image_source_type,
+                caption_hint=image.caption_hint,
+            ) for (_, _, image), edit in zip(positions, edits, strict=True)
+        ]
+        index, stored_images = build_source_index(
+            markdown, source_blocks, markdown, images, image_offsets=rewritten_edit_starts(edits),
+        )
+
+        metadata: dict[str, object] = {
+            "parser": "mineru",
+            "assembly_mode": assembly_mode,
+            "title": title,
+            "page_count": page_count,
+            "original_path": original_path,
+            "image_count": len(stored_images),
+            "figure_count": sum(img.image_source_type == "mineru_figure" for img in stored_images),
+            "chart_count": sum(img.image_source_type == "mineru_chart" for img in stored_images),
+            "table_image_count": sum(img.image_source_type == "mineru_table" for img in stored_images),
+            "mineru_model_version": model_version,
+            "mineru_batch_id": batch_id,
+        }
+        if isinstance(layout, dict):
+            if layout.get("_version_name"):
+                metadata["mineru_version_name"] = str(layout["_version_name"])
+            if layout.get("_backend"):
+                metadata["mineru_backend"] = str(layout["_backend"])
+
+        return PreparedPDFDocument(
+            markdown=markdown,
+            source_blocks=source_blocks,
+            images=stored_images,
+            file_hash=digest,
+            metadata=metadata,
+            source_index=index,
+        )
 
 
 def resolve_parser_backend(options: PDFParseOptions | None = None) -> PDFParserBackend:
-    """解析生效的 PDF 解析后端分支：显式选项 > 环境变量/.env > 默认主力 mineru。"""
+    """解析当前生效的 PDF 解析后端分支：显式 ``options.parser`` > 环境变量/.env > 默认主力 ``mineru``。"""
     if options is not None and options.parser is not None:
         return options.parser
     env_file = options.mineru_env_file if options is not None else None
     try:
-        return PDFParserSettings.from_env(env_file=env_file).backend
+        return PDFParserSettings.from_env(
+            env_file=env_file, auto_discover=options is None or options.mineru_auto_discover,
+        ).backend
     except ValueError as exc:
         raise PDFParseError(str(exc)) from exc
 
 
 def resolve_mineru_settings(options: PDFParseOptions) -> MinerUSettings:
-    """合并环境变量/.env 与单次调用选项，生成经校验的 MinerU 配置。"""
+    """合并环境变量/.env 与单次调用覆盖项，校验并返回可用的 ``MinerUSettings``。"""
     try:
-        base = PDFParserSettings.from_env(env_file=options.mineru_env_file).mineru
         overrides: dict[str, Any] = {}
         if options.mineru_api_token is not None:
             overrides["api_token"] = options.mineru_api_token.strip()
@@ -81,32 +250,28 @@ def resolve_mineru_settings(options: PDFParseOptions) -> MinerUSettings:
             overrides["poll_interval_sec"] = options.mineru_poll_interval_sec
         if options.mineru_timeout_sec is not None:
             overrides["timeout_sec"] = options.mineru_timeout_sec
-        settings = replace(base, **overrides) if overrides else base
+        # 服务已固定全部参数时，避免任务执行期间再次读取并校验宿主环境。
+        if options.mineru_env_file is None and all(f.name in overrides for f in fields(MinerUSettings)):
+            settings = MinerUSettings(**overrides)
+        else:
+            base = PDFParserSettings.from_env(
+                env_file=options.mineru_env_file, auto_discover=options.mineru_auto_discover,
+            ).mineru
+            settings = replace(base, **overrides) if overrides else base
     except (FileNotFoundError, ValueError) as exc:
-        raise PDFParseError(f"MinerU 配置无效: {exc}") from exc
+        raise MinerUConfigurationError(f"MinerU 配置无效: {exc}") from exc
 
     if not settings.api_token:
-        raise PDFParseError(
+        raise MinerUConfigurationError(
             "未配置 MINERU_API_TOKEN：请在项目 .env 或环境变量中设置，"
             "或通过 PDF_PARSER_BACKEND=pymupdf / PDFParseOptions(parser='pymupdf') 切换回本地 PyMuPDF 解析器"
         )
     return settings
 
 
-def _infer_upload_filename(source: PDFInput, digest: str) -> str:
-    if isinstance(source, (str, Path)):
-        name = Path(source).name.strip()
-        if name:
-            return name if name.lower().endswith(".pdf") else f"{name}.pdf"
-    return f"document_{digest[:16]}.pdf"
-
-
 def _prepare_pdf_bytes(source: PDFInput, file_hash: str | None) -> tuple[bytes, str, str, int | None]:
-    """统一执行输入读取、魔数与大小校验、SHA-256 核验以及可选的本地加密/空页预检。"""
-    data = read_pdf_input(source)
-    digest = sha256(data).hexdigest()
-    if file_hash is not None and file_hash.lower() != digest:
-        raise PDFParseError("supplied SHA-256 does not match PDF bytes")
+    """统一执行 PDF 字节读取、体积与魔数校验、SHA-256 核验以及可选的本地加密/空页预检。"""
+    data, digest = read_verified_pdf_input(source, file_hash)
 
     local_page_count: int | None = None
     try:
@@ -120,64 +285,13 @@ def _prepare_pdf_bytes(source: PDFInput, file_hash: str | None) -> tuple[bytes, 
     return data, digest, _infer_upload_filename(source, digest), local_page_count
 
 
-def _build_batch_payload(
-    filename: str, data_id: str, options: PDFParseOptions, settings: MinerUSettings,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "enable_formula": bool(options.mineru_enable_formula),
-        "enable_table": bool(options.mineru_enable_table),
-        "model_version": settings.model_version,
-        "files": [
-            {
-                "name": filename,
-                "is_ocr": bool(options.force_scanned),
-                "data_id": data_id,
-            }
-        ],
-    }
-    if settings.language:
-        payload["language"] = settings.language
-    return payload
-
-
-def _parse_json_response(response: httpx.Response, stage: str) -> dict[str, Any]:
-    if response.status_code < 200 or response.status_code >= 300:
-        detail = response.text[:300].strip()
-        raise PDFParseError(f"MinerU {stage} HTTP {response.status_code}: {detail}")
-    try:
-        body = response.json()
-    except ValueError as exc:
-        raise PDFParseError(f"MinerU {stage} 返回非合法 JSON") from exc
-    if not isinstance(body, dict):
-        raise PDFParseError(f"MinerU {stage} 响应结构异常")
-    if body.get("code") != 0:
-        msg = str(body.get("msg") or body.get("message") or "unknown error")
-        raise PDFParseError(f"MinerU {stage} 接口失败 (code={body.get('code')}): {msg}")
-    data = body.get("data")
-    if not isinstance(data, dict):
-        raise PDFParseError(f"MinerU {stage} 缺少 data 字段")
-    return data
-
-
-def _extract_upload_target(data: dict[str, Any]) -> tuple[str, str]:
-    batch_id = str(data.get("batch_id") or "").strip()
-    file_urls = data.get("file_urls")
-    if not batch_id or not isinstance(file_urls, list) or not file_urls or not isinstance(file_urls[0], str):
-        raise PDFParseError("MinerU 批量上传接口未返回有效的 batch_id 或 file_urls")
-    return batch_id, file_urls[0]
-
-
-def _extract_poll_item(data: dict[str, Any], data_id: str) -> dict[str, Any]:
-    results = data.get("extract_result")
-    if not isinstance(results, list) or not results:
-        raise PDFParseError("MinerU 批次查询结果缺少 extract_result")
-    for item in results:
-        if isinstance(item, dict) and item.get("data_id") == data_id:
-            return item
-    first = results[0]
-    if not isinstance(first, dict):
-        raise PDFParseError("MinerU 批次查询结果项格式异常")
-    return first
+def _infer_upload_filename(source: PDFInput, digest: str) -> str:
+    """基于本地路径或内容摘要推导提交给 MinerU 批量上传接口的 ``.pdf`` 文件名。"""
+    if isinstance(source, (str, Path)):
+        name = Path(source).name.strip()
+        if name:
+            return name if name.lower().endswith(".pdf") else f"{name}.pdf"
+    return f"document_{digest[:16]}.pdf"
 
 
 def _download_mineru_zip_sync(
@@ -189,6 +303,7 @@ def _download_mineru_zip_sync(
     *,
     client: httpx.Client | None = None,
 ) -> tuple[bytes, str]:
+    """同步执行 MinerU 申请上传链接 -> OSS 裸 PUT -> 状态轮询 -> 结果 ZIP 下载全流程。"""
     data_id = f"shed_{digest[:16]}"
     auth_headers = {"Authorization": f"Bearer {settings.api_token}"}
     json_headers = {**auth_headers, "Content-Type": "application/json"}
@@ -231,7 +346,7 @@ def _download_mineru_zip_sync(
                 raise PDFParseError(f"MinerU 返回未知任务状态: {state!r}")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise PDFParseError(f"MinerU 解析超时（>{settings.timeout_sec}s，batch_id={batch_id}，最后状态={state}）")
+                raise MinerUPollTimeout(f"MinerU 解析超时（>{settings.timeout_sec}s，batch_id={batch_id}，最后状态={state}）")
             time.sleep(min(settings.poll_interval_sec, remaining))
 
         try:
@@ -255,6 +370,7 @@ async def _download_mineru_zip_async(
     *,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[bytes, str]:
+    """原生异步执行 MinerU 申请上传链接 -> OSS 裸 PUT -> 状态轮询 -> 结果 ZIP 下载全流程。"""
     data_id = f"shed_{digest[:16]}"
     auth_headers = {"Authorization": f"Bearer {settings.api_token}"}
     json_headers = {**auth_headers, "Content-Type": "application/json"}
@@ -298,7 +414,7 @@ async def _download_mineru_zip_async(
                 raise PDFParseError(f"MinerU 返回未知任务状态: {state!r}")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise PDFParseError(f"MinerU 解析超时（>{settings.timeout_sec}s，batch_id={batch_id}，最后状态={state}）")
+                raise MinerUPollTimeout(f"MinerU 解析超时（>{settings.timeout_sec}s，batch_id={batch_id}，最后状态={state}）")
             await asyncio.sleep(min(settings.poll_interval_sec, remaining))
 
         try:
@@ -313,18 +429,72 @@ async def _download_mineru_zip_async(
             await http_client.aclose()
 
 
-def _normalize_zip_member(name: str) -> str | None:
-    cleaned = name.replace("\\", "/").lstrip("./")
-    if not cleaned or cleaned.endswith("/") or cleaned.startswith("/"):
-        return None
-    parts = PurePosixPath(cleaned).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        return None
-    return "/".join(parts)
+def _build_batch_payload(
+    filename: str, data_id: str, options: PDFParseOptions, settings: MinerUSettings,
+) -> dict[str, Any]:
+    """构造提交至 ``/file-urls/batch`` 的单文件解析参数载荷（公式、表格、OCR 与模型版本）。"""
+    payload: dict[str, Any] = {
+        "enable_formula": bool(options.mineru_enable_formula),
+        "enable_table": bool(options.mineru_enable_table),
+        "model_version": settings.model_version,
+        "files": [
+            {
+                "name": filename,
+                "is_ocr": bool(options.force_scanned),
+                "data_id": data_id,
+            }
+        ],
+    }
+    if settings.language:
+        payload["language"] = settings.language
+    return payload
+
+
+def _parse_json_response(response: httpx.Response, stage: str) -> dict[str, Any]:
+    """校验 MinerU REST 响应 HTTP 状态码与业务 ``code == 0``，提取结构化 ``data`` 字典。"""
+    if response.status_code < 200 or response.status_code >= 300:
+        detail = response.text[:300].strip()
+        raise PDFParseError(f"MinerU {stage} HTTP {response.status_code}: {detail}")
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise PDFParseError(f"MinerU {stage} 返回非合法 JSON") from exc
+    if not isinstance(body, dict):
+        raise PDFParseError(f"MinerU {stage} 响应结构异常")
+    if body.get("code") != 0:
+        msg = str(body.get("msg") or body.get("message") or "unknown error")
+        raise PDFParseError(f"MinerU {stage} 接口失败 (code={body.get('code')}): {msg}")
+    data = body.get("data")
+    if not isinstance(data, dict):
+        raise PDFParseError(f"MinerU {stage} 缺少 data 字段")
+    return data
+
+
+def _extract_upload_target(data: dict[str, Any]) -> tuple[str, str]:
+    """从批量初始化响应中提取 ``batch_id`` 与首个预签名上传地址。"""
+    batch_id = str(data.get("batch_id") or "").strip()
+    file_urls = data.get("file_urls")
+    if not batch_id or not isinstance(file_urls, list) or not file_urls or not isinstance(file_urls[0], str):
+        raise PDFParseError("MinerU 批量上传接口未返回有效的 batch_id 或 file_urls")
+    return batch_id, file_urls[0]
+
+
+def _extract_poll_item(data: dict[str, Any], data_id: str) -> dict[str, Any]:
+    """从批次轮询响应列表中匹配当前 ``data_id`` 对应的任务状态条目。"""
+    results = data.get("extract_result")
+    if not isinstance(results, list) or not results:
+        raise PDFParseError("MinerU 批次查询结果缺少 extract_result")
+    for item in results:
+        if isinstance(item, dict) and item.get("data_id") == data_id:
+            return item
+    first = results[0]
+    if not isinstance(first, dict):
+        raise PDFParseError("MinerU 批次查询结果项格式异常")
+    return first
 
 
 def _read_mineru_zip(zip_bytes: bytes) -> tuple[list[dict[str, Any]] | None, str | None, dict[str, Any] | None, dict[str, bytes]]:
-    """安全解压 MinerU 结果包，提取 content_list、full.md、layout.json 与图片字节表。"""
+    """在解压总字节上限与防路径穿越保护下读取 ZIP 中的 ``content_list``、``full.md``、``layout.json`` 与图片字节表。"""
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
     except zipfile.BadZipFile as exc:
@@ -345,7 +515,7 @@ def _read_mineru_zip(zip_bytes: bytes) -> tuple[list[dict[str, Any]] | None, str
                 continue
             total_size += max(0, info.file_size)
             if total_size > _MAX_ZIP_EXPANDED_BYTES:
-                raise PDFParseError("MinerU 结果压缩包解压体积超过安全上限")
+                raise MinerUResourceLimit("MinerU 结果压缩包解压体积超过安全上限")
             lower = normalized.lower()
             basename = PurePosixPath(normalized).name.lower()
             if (basename == "content_list.json" or basename.endswith("_content_list.json")) and not basename.endswith("_content_list_v2.json"):
@@ -386,155 +556,15 @@ def _read_mineru_zip(zip_bytes: bytes) -> tuple[list[dict[str, Any]] | None, str
     return content_list, full_md, layout, images
 
 
-def _clean_mineru_text(text: str) -> str:
-    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-    return _CONTROL_ARTIFACTS.sub("", cleaned).strip()
-
-
-def _normalize_mineru_bbox(raw: object) -> BBox | None:
-    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+def _normalize_zip_member(name: str) -> str | None:
+    """规范化 ZIP 成员 POSIX 路径并拒绝目录条目、绝对路径及 ``..`` 目录穿越。"""
+    cleaned = name.replace("\\", "/").lstrip("./")
+    if not cleaned or cleaned.endswith("/") or cleaned.startswith("/"):
         return None
-    try:
-        x0, y0, x1, y1 = (float(v) for v in raw)
-    except (TypeError, ValueError):
+    parts = PurePosixPath(cleaned).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
         return None
-    if max(abs(x0), abs(y0), abs(x1), abs(y1)) > 1.0:
-        x0, y0, x1, y1 = x0 / 1000.0, y0 / 1000.0, x1 / 1000.0, y1 / 1000.0
-    x0 = round(min(1.0, max(0.0, x0)), 4)
-    y0 = round(min(1.0, max(0.0, y0)), 4)
-    x1 = round(min(1.0, max(0.0, x1)), 4)
-    y1 = round(min(1.0, max(0.0, y1)), 4)
-    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
-        return None
-    return (x0, y0, x1, y1)
-
-
-def _lookup_zip_image(raw_path: str, zip_images: dict[str, bytes]) -> tuple[str, bytes] | None:
-    normalized = _normalize_zip_member(raw_path)
-    if normalized is None:
-        return None
-    if normalized in zip_images:
-        return normalized, zip_images[normalized]
-    basename = PurePosixPath(normalized).name
-    for key, content in zip_images.items():
-        if PurePosixPath(key).name == basename:
-            return key, content
-    return None
-
-
-def _normalize_image_asset(
-    raw_name: str,
-    raw_bytes: bytes,
-    page: int,
-    bbox: BBox | None,
-    image_source_type: str,
-    caption_hint: str,
-    used_refs: dict[str, ExtractedImage],
-) -> ExtractedImage:
-    """将 MinerU 导出的图片规范化为符合 storage.py 契约的 .jpg/.png 资产并去重。"""
-    basename = PurePosixPath(raw_name).name
-    suffix = PurePosixPath(basename).suffix.lower()
-    if suffix == ".png":
-        ext, mime_type, final_bytes = ".png", "image/png", raw_bytes
-    elif suffix in (".jpg", ".jpeg"):
-        ext, mime_type, final_bytes = ".jpg", "image/jpeg", raw_bytes
-    else:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            rgb = img.convert("RGB")
-            with io.BytesIO() as buf:
-                rgb.save(buf, format="JPEG", quality=90, optimize=True)
-                final_bytes = buf.getvalue()
-        ext, mime_type = ".jpg", "image/jpeg"
-
-    digest = sha256(final_bytes).hexdigest()
-    candidate_name = f"{PurePosixPath(basename).stem}{ext}"
-    if _SAFE_IMAGE_NAME.fullmatch(candidate_name):
-        ref_path = f"images/{candidate_name}"
-    else:
-        ref_path = f"images/mineru_p{page}_{digest[:16]}{ext}"
-
-    existing = used_refs.get(ref_path)
-    if existing is not None:
-        if existing.sha256 == digest:
-            return ExtractedImage(
-                ref_path=ref_path,
-                image_bytes=existing.image_bytes,
-                mime_type=existing.mime_type,
-                sha256=existing.sha256,
-                page=page,
-                bbox=bbox,
-                image_source_type=image_source_type,
-                caption_hint=caption_hint,
-            )
-        ref_path = f"images/mineru_p{page}_{digest[:16]}{ext}"
-
-    extracted = ExtractedImage(
-        ref_path=ref_path,
-        image_bytes=final_bytes,
-        mime_type=mime_type,
-        sha256=digest,
-        page=page,
-        bbox=bbox,
-        image_source_type=image_source_type,
-        caption_hint=caption_hint,
-    )
-    used_refs[ref_path] = extracted
-    return extracted
-
-
-def _safe_alt_text(caption_hint: str, ref_path: str) -> str:
-    cleaned = " ".join(caption_hint.split()).replace("[", "(").replace("]", ")")
-    if cleaned:
-        return cleaned[:160]
-    return ref_path.rsplit("/", 1)[-1]
-
-
-def _join_text_items(value: object) -> str:
-    if isinstance(value, str):
-        return _clean_mineru_text(value)
-    if isinstance(value, Sequence):
-        parts = [_clean_mineru_text(str(item)) for item in value if item is not None and _clean_mineru_text(str(item))]
-        return "\n".join(parts)
-    return ""
-
-
-def _resolve_heading_level(
-    heading_text: str,
-    raw_level: object,
-    options: PDFParseOptions,
-    *,
-    has_title: bool,
-    appendix_context: str | None,
-) -> tuple[int, str, bool]:
-    """计算规范的 Markdown 标题层级，并识别是否为参考文献/附录章节边界。"""
-    try:
-        parsed_level = int(raw_level) if raw_level is not None else 2
-    except (TypeError, ValueError):
-        parsed_level = 2
-    parsed_level = max(1, min(6, parsed_level))
-
-    match = _section_match(heading_text, strong=True)
-    section = _section_key(match) if match is not None else ""
-    lettered = _LETTERED_HEADING.match(heading_text) if appendix_context else None
-    is_appendix = section in _APPENDICES or lettered is not None
-
-    if parsed_level == 1 and not has_title and section not in _REFERENCES and not is_appendix:
-        return 1, section, False
-
-    if options.detect_headings:
-        numbered = (
-            lettered
-            or (match if match is not None and match["number"] else None)
-            or _NUMBERED_HEADING.match(heading_text)
-            or _ROMAN_HEADING.match(heading_text)
-            or _DOTTED_HEADING.match(heading_text)
-        )
-        if numbered is not None:
-            number = (numbered["number"] or "").strip()
-            level = min(6, 2 + number.count("."))
-            return level, section, is_appendix
-
-    return max(2, parsed_level), section, is_appendix
+    return "/".join(parts)
 
 
 def _assemble_from_content_list(
@@ -543,6 +573,7 @@ def _assemble_from_content_list(
     file_hash: str,
     options: PDFParseOptions,
 ) -> tuple[str, str, tuple[SourceBlock, ...], list[tuple[int, ExtractedImage]], dict[str, ExtractedImage], int]:
+    """遍历 ``content_list.json`` 按学术章节规则过滤装饰元素/参考文献/附录，装配正文、坐标与图块。"""
     entries: list[str] = []
     source_blocks: list[SourceBlock] = []
     image_refs: list[tuple[int, ExtractedImage]] = []
@@ -564,15 +595,12 @@ def _assemble_from_content_list(
         if entries:
             offset += 2
         block_seq += 1
-        locator = SourceLocator(
-            type="pdf",
-            page=page,
-            bbox=bbox,
-            mapping="exact",
-            source_hash=file_hash,
-            source_id=source_id or f"mineru:{page}:{block_seq}",
-        )
-        source_blocks.append(SourceBlock(start=offset, end=offset + len(cleaned), locator=locator))
+        if page > 0:
+            locator = SourceLocator(
+                type="pdf", page=page, bbox=bbox, mapping="exact", source_hash=file_hash,
+                source_id=source_id or f"mineru:{page}:{block_seq}",
+            )
+            source_blocks.append(SourceBlock(start=offset, end=offset + len(cleaned), locator=locator))
         entries.append(cleaned)
         offset += len(cleaned)
 
@@ -585,16 +613,13 @@ def _assemble_from_content_list(
             offset += 2
         block_seq += 1
         name = image.ref_path.rsplit("/", 1)[-1]
-        locator = SourceLocator(
-            type="pdf",
-            page=image.page,
-            bbox=image.bbox,
-            mapping="exact",
-            source_hash=file_hash,
-            source_id=f"mineru:{image.page}:{name}",
-        )
         start = offset
-        source_blocks.append(SourceBlock(start=start, end=start + len(text), locator=locator))
+        if image.page > 0:
+            locator = SourceLocator(
+                type="pdf", page=image.page, bbox=image.bbox, mapping="exact", source_hash=file_hash,
+                source_id=f"mineru:{image.page}:{name}",
+            )
+            source_blocks.append(SourceBlock(start=start, end=start + len(text), locator=locator))
         entries.append(text)
         offset += len(text)
         image_refs.append((start + len(prefix), image))
@@ -602,11 +627,7 @@ def _assemble_from_content_list(
     for item in content_list:
         block_type = str(item.get("type") or "text").strip().lower()
         raw_page_idx = item.get("page_idx")
-        try:
-            page = int(raw_page_idx) + 1 if raw_page_idx is not None else 1
-        except (TypeError, ValueError):
-            page = 1
-        page = max(1, page)
+        page = raw_page_idx + 1 if type(raw_page_idx) is int and raw_page_idx >= 0 else 0
         max_page = max(max_page, page)
         bbox = _normalize_mineru_bbox(item.get("bbox"))
 
@@ -685,6 +706,8 @@ def _assemble_from_content_list(
                     unique_images,
                 )
                 append_image_block(image)
+            elif raw_img_path[:11].lower() == "data:image/":
+                append_block(f"![{_safe_alt_text(caption, 'image')}]({raw_img_path})", page, bbox)
             if caption:
                 append_block(caption, page, bbox)
             if footnote:
@@ -711,6 +734,8 @@ def _assemble_from_content_list(
                         img_name, img_bytes, page, bbox, "mineru_table", caption, unique_images,
                     )
                     append_image_block(image)
+                elif raw_img_path[:11].lower() == "data:image/":
+                    append_block(f"![{_safe_alt_text(caption, 'image')}]({raw_img_path})", page, bbox)
             if footnote:
                 append_block(footnote, page, bbox)
             continue
@@ -752,204 +777,236 @@ def _assemble_from_content_list(
 
 
 def _assemble_from_full_markdown(
-    full_md: str,
-    zip_images: dict[str, bytes],
-    file_hash: str,
-) -> tuple[str, str, tuple[SourceBlock, ...], list[tuple[int, ExtractedImage]], dict[str, ExtractedImage]]:
-    """当 ZIP 缺少 content_list.json 时，从 full.md 降级构建标准 Markdown 与图片资产。"""
-    cleaned_md = _clean_mineru_text(full_md)
-    raw_paragraphs = [part.strip() for part in re.split(r"\n{2,}", cleaned_md) if part.strip()]
-    entries: list[str] = []
-    source_blocks: list[SourceBlock] = []
-    image_refs: list[tuple[int, ExtractedImage]] = []
-    unique_images: dict[str, ExtractedImage] = {}
-    offset = 0
-    title = ""
+    full_md: str, file_hash: str, *, single_page: bool,
+) -> tuple[str, str, tuple[SourceBlock, ...]]:
+    """缺少 ``content_list`` 时基于 ``full.md`` 保留图文与代码结构（单页文档按段生成页级定位块）。"""
+    # 保留缩进代码、行尾硬换行和围栏内的空行，防止示例图片被误认为真实附件。
+    text = _CONTROL_ARTIFACTS.sub("", full_md.replace("\r\n", "\n").replace("\r", "\n")).strip("\n")
+    heading = re.search(r"^# (.+)$", text, re.M)
+    title = heading[1].strip() if heading else ""
+    blocks = []
+    if single_page:
+        for idx, paragraph in enumerate(re.finditer(r"[^\n]+(?:\n[^\n]+)*", text), 1):
+            if not paragraph[0].strip():
+                continue
+            blocks.append(SourceBlock(
+                start=paragraph.start(), end=paragraph.end(),
+                locator=SourceLocator(type="pdf", page=1, mapping="exact", source_hash=file_hash,
+                                      source_id=f"mineru:md:{idx}"),
+            ))
+    return text, title, tuple(blocks)
 
-    for idx, paragraph in enumerate(raw_paragraphs, 1):
-        if not title and paragraph.startswith("# "):
-            title = paragraph[2:].strip()
-        rebuilt: list[str] = []
-        local_refs: list[tuple[int, ExtractedImage]] = []
-        cursor = 0
-        out_len = 0
-        for match in _MARKDOWN_IMAGE_RE.finditer(paragraph):
-            before = paragraph[cursor:match.start()]
-            rebuilt.append(before)
-            out_len += len(before)
-            raw_path = match.group("path").strip()
-            alt = match.group("alt").strip()
-            found = _lookup_zip_image(raw_path, zip_images)
-            if found is not None:
-                img_name, img_bytes = found
-                image = _normalize_image_asset(img_name, img_bytes, 1, None, "mineru_figure", alt, unique_images)
-                prefix = f"![{_safe_alt_text(alt, image.ref_path)}]("
-                local_refs.append((out_len + len(prefix), image))
-                replacement = f"{prefix}{image.ref_path})"
-                rebuilt.append(replacement)
-                out_len += len(replacement)
-            else:
-                original = match.group(0)
-                rebuilt.append(original)
-                out_len += len(original)
-            cursor = match.end()
-        tail = paragraph[cursor:]
-        rebuilt.append(tail)
-        rendered = "".join(rebuilt)
-        if not rendered:
+
+def _zip_references(
+    text: str, blocks: tuple[SourceBlock, ...], generated: list[tuple[int, ExtractedImage]],
+    unique: dict[str, ExtractedImage], zip_images: dict[str, bytes],
+) -> list[tuple[int, int, ExtractedImage]]:
+    """综合结构化图块与正文/表格内的 Markdown/HTML 图片引用，在 ZIP 资产表中定位并去重映射。"""
+    refs = [(at, at + len(img.ref_path), img) for at, img in generated]
+    if not zip_images:
+        return refs
+    visible = without_code_literals(text)
+    targets = []
+    for image, start, end in scan_markdown_image_targets(visible):
+        raw = text[start:end]
+        target = split_markdown_image_target(raw, zip_images) or split_markdown_image_target(raw)
+        if target:
+            path, lo, hi = target
+            targets.append((start + lo, start + hi, path, text[image + 2:start - 2].strip()))
+    for match in HTML_IMAGE_SRC.finditer(visible):
+        targets.append((*match.span("src"), match["src"].strip(), ""))
+
+    # 结构化图块按文档顺序生成并优先保留。其余引用只接受第一个成功解析的非重叠区间。
+    reserved = [(start, end) for start, end, _ in refs]
+    block_idx = reserved_idx = last_end = 0
+    for start, end, path, caption in sorted(targets):
+        while reserved_idx < len(reserved) and reserved[reserved_idx][1] <= start:
+            reserved_idx += 1
+        if start < last_end or (reserved_idx < len(reserved) and reserved[reserved_idx][0] < end):
             continue
-        if entries:
-            offset += 2
-        start = offset
-        source_blocks.append(SourceBlock(
-            start=start,
-            end=start + len(rendered),
-            locator=SourceLocator(
-                type="pdf",
-                page=1,
-                bbox=None,
-                mapping="exact",
-                source_hash=file_hash,
-                source_id=f"mineru:md:{idx}",
-            ),
-        ))
-        for local_at, image in local_refs:
-            image_refs.append((start + local_at, image))
-        entries.append(rendered)
-        offset += len(rendered)
-
-    return "\n\n".join(entries), title, tuple(source_blocks), image_refs, unique_images
+        found = _lookup_zip_image(path, zip_images)
+        if not found:
+            continue
+        while block_idx < len(blocks) and blocks[block_idx].end <= start:
+            block_idx += 1
+        block = blocks[block_idx] if block_idx < len(blocks) else None
+        loc = block.locator if block and block.start <= start else None
+        image = _normalize_image_asset(*found, loc.page if loc else 0, loc.bbox if loc else None,
+                                       "mineru_figure", caption, unique)
+        refs.append((start, end, image))
+        last_end = end
+    refs.sort(key=lambda ref: ref[0])
+    return refs
 
 
-def build_prepared_document_from_mineru_zip(
-    data: bytes,
-    digest: str,
-    zip_bytes: bytes,
+def _resolve_heading_level(
+    heading_text: str,
+    raw_level: object,
     options: PDFParseOptions,
     *,
-    storage_root: str | Path | None = None,
-    batch_id: str = "",
-    model_version: str = "",
-    local_page_count: int | None = None,
-) -> PreparedPDFDocument:
-    """将 MinerU 返回的 ZIP 压缩包转换为标准 PreparedPDFDocument 并持久化原件与图片。"""
-    content_list, full_md, layout, zip_images = _read_mineru_zip(zip_bytes)
+    has_title: bool,
+    appendix_context: str | None,
+) -> tuple[int, str, bool]:
+    """结合 MinerU 级别、编号标题模式与附录上下文计算规范 Markdown 标题级别（H1~H6）。"""
+    try:
+        parsed_level = int(raw_level) if raw_level is not None else 2
+    except (TypeError, ValueError):
+        parsed_level = 2
+    parsed_level = max(1, min(6, parsed_level))
 
-    if content_list:
-        parsed, title, source_blocks, image_refs, unique_images, max_page = _assemble_from_content_list(
-            content_list, zip_images, digest, options,
+    match = _section_match(heading_text, strong=True)
+    section = _section_key(match) if match is not None else ""
+    lettered = _LETTERED_HEADING.match(heading_text) if appendix_context else None
+    is_appendix = section in _APPENDICES or lettered is not None
+
+    if parsed_level == 1 and not has_title and section not in _REFERENCES and not is_appendix:
+        return 1, section, False
+
+    if options.detect_headings:
+        numbered = (
+            lettered
+            or (match if match is not None and match["number"] else None)
+            or _NUMBERED_HEADING.match(heading_text)
+            or _ROMAN_HEADING.match(heading_text)
+            or _DOTTED_HEADING.match(heading_text)
         )
-        assembly_mode = "content_list"
-    elif full_md is not None:
-        parsed, title, source_blocks, image_refs, unique_images = _assemble_from_full_markdown(
-            full_md, zip_images, digest,
-        )
-        max_page = 0
-        assembly_mode = "full_md"
+        if numbered is not None:
+            number = (numbered["number"] or "").strip()
+            level = min(6, 2 + number.count("."))
+            return level, section, is_appendix
+
+    return max(2, parsed_level), section, is_appendix
+
+
+def _normalize_image_asset(
+    raw_name: str,
+    raw_bytes: bytes,
+    page: int,
+    bbox: BBox | None,
+    image_source_type: str,
+    caption_hint: str,
+    used_refs: dict[str, ExtractedImage],
+) -> ExtractedImage:
+    """将 MinerU 导出的任意格式图片规范化为符合 ``storage.py`` 契约的 ``.jpg``/``.png`` 资产并按内容去重。"""
+    basename = PurePosixPath(raw_name).name
+    suffix = PurePosixPath(basename).suffix.lower()
+    if suffix == ".png":
+        ext, mime_type, final_bytes = ".png", "image/png", raw_bytes
+    elif suffix in (".jpg", ".jpeg"):
+        ext, mime_type, final_bytes = ".jpg", "image/jpeg", raw_bytes
     else:
-        raise PDFParseError("MinerU 结果压缩包中未找到 content_list.json 或 full.md")
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb = img.convert("RGB")
+            with io.BytesIO() as buf:
+                rgb.save(buf, format="JPEG", quality=90, optimize=True)
+                final_bytes = buf.getvalue()
+        ext, mime_type = ".jpg", "image/jpeg"
 
-    layout_pages = layout.get("pdf_info") if isinstance(layout, dict) else None
-    layout_page_count = len(layout_pages) if isinstance(layout_pages, list) else 0
-    page_count = local_page_count or layout_page_count or max_page
+    digest = sha256(final_bytes).hexdigest()
+    candidate_name = f"{PurePosixPath(basename).stem}{ext}"
+    if _SAFE_IMAGE_NAME.fullmatch(candidate_name):
+        ref_path = f"images/{candidate_name}"
+    else:
+        # 同一 ZIP 资源即使出现在多页也只保存一份，每次出现的定位单独保留。
+        ref_path = f"images/mineru_{digest[:16]}{ext}"
 
-    with store_document(data, digest, list(unique_images.values()), storage_root) as (original_path, urls):
-        edits = [TextEdit(at, at + len(image.ref_path), urls[image.ref_path]) for at, image in image_refs]
-        markdown = rewrite_markdown(parsed, edits)
-        if has_unresolved_inline_image(markdown):
-            raise PDFParseError("unresolved inline image base64 payload remains before chunking")
-        source_blocks = remap_source_blocks(source_blocks, edits)
-        stored_images: list[StoredImage] = []
-        block_i, delta = 0, 0
-        for (at, image), edit in zip(image_refs, edits, strict=True):
-            serving_at = at + delta
-            while source_blocks[block_i].end <= serving_at:
-                block_i += 1
-            stored_images.append(StoredImage(
-                original_ref=image.ref_path,
-                serving_url=edit.replacement,
-                mime_type=image.mime_type,
-                sha256=image.sha256,
-                image_source_type=image.image_source_type,
-                caption_hint=image.caption_hint,
-                source_locators=(source_blocks[block_i].locator,),
-            ))
-            delta += len(edit.replacement) - (edit.end - edit.start)
+    existing = used_refs.get(ref_path)
+    if existing is not None:
+        if existing.sha256 == digest:
+            return ExtractedImage(
+                ref_path=ref_path,
+                image_bytes=existing.image_bytes,
+                mime_type=existing.mime_type,
+                sha256=existing.sha256,
+                page=page,
+                bbox=bbox,
+                image_source_type=image_source_type,
+                caption_hint=caption_hint,
+            )
+        ref_path = f"images/mineru_{digest[:16]}{ext}"
 
-        metadata: dict[str, object] = {
-            "parser": "mineru",
-            "assembly_mode": assembly_mode,
-            "title": title,
-            "page_count": page_count,
-            "original_path": original_path,
-            "image_count": len(stored_images),
-            "figure_count": sum(img.image_source_type == "mineru_figure" for img in stored_images),
-            "chart_count": sum(img.image_source_type == "mineru_chart" for img in stored_images),
-            "table_image_count": sum(img.image_source_type == "mineru_table" for img in stored_images),
-            "mineru_model_version": model_version,
-            "mineru_batch_id": batch_id,
-        }
-        if isinstance(layout, dict):
-            if layout.get("_version_name"):
-                metadata["mineru_version_name"] = str(layout["_version_name"])
-            if layout.get("_backend"):
-                metadata["mineru_backend"] = str(layout["_backend"])
-
-        return PreparedPDFDocument(
-            markdown=markdown,
-            source_blocks=source_blocks,
-            images=tuple(stored_images),
-            file_hash=digest,
-            metadata=metadata,
-        )
-
-
-def parse_pdf_mineru(
-    source: PDFInput,
-    options: PDFParseOptions | None = None,
-    *,
-    file_hash: str | None = None,
-    storage_root: str | Path | None = None,
-    client: httpx.Client | None = None,
-) -> PreparedPDFDocument:
-    """通过 MinerU 云端 API v4 同步解析 PDF 并输出标准 PreparedPDFDocument。"""
-    options = options or PDFParseOptions()
-    settings = resolve_mineru_settings(options)
-    data, digest, filename, local_page_count = _prepare_pdf_bytes(source, file_hash)
-    zip_bytes, batch_id = _download_mineru_zip_sync(data, filename, digest, options, settings, client=client)
-    return build_prepared_document_from_mineru_zip(
-        data,
-        digest,
-        zip_bytes,
-        options,
-        storage_root=storage_root,
-        batch_id=batch_id,
-        model_version=settings.model_version,
-        local_page_count=local_page_count,
+    extracted = ExtractedImage(
+        ref_path=ref_path,
+        image_bytes=final_bytes,
+        mime_type=mime_type,
+        sha256=digest,
+        page=page,
+        bbox=bbox,
+        image_source_type=image_source_type,
+        caption_hint=caption_hint,
     )
+    used_refs[ref_path] = extracted
+    return extracted
 
 
-async def parse_pdf_mineru_async(
-    source: PDFInput,
-    options: PDFParseOptions | None = None,
-    *,
-    file_hash: str | None = None,
-    storage_root: str | Path | None = None,
-    client: httpx.AsyncClient | None = None,
-) -> PreparedPDFDocument:
-    """通过 MinerU 云端 API v4 原生异步解析 PDF 并输出标准 PreparedPDFDocument。"""
-    options = options or PDFParseOptions()
-    settings = resolve_mineru_settings(options)
-    data, digest, filename, local_page_count = await asyncio.to_thread(_prepare_pdf_bytes, source, file_hash)
-    zip_bytes, batch_id = await _download_mineru_zip_async(data, filename, digest, options, settings, client=client)
-    return await asyncio.to_thread(
-        build_prepared_document_from_mineru_zip,
-        data,
-        digest,
-        zip_bytes,
-        options,
-        storage_root=storage_root,
-        batch_id=batch_id,
-        model_version=settings.model_version,
-        local_page_count=local_page_count,
-    )
+def _lookup_zip_image(raw_path: str, zip_images: dict[str, bytes]) -> tuple[str, bytes] | None:
+    """按规范相对路径、URL 解码路径与文件名回退在 ZIP 图片字典中查找目标字节。"""
+    if "://" in raw_path or raw_path[:5].lower() == "data:":
+        return None
+    normalized = _normalize_zip_member(raw_path)
+    if normalized is None:
+        return None
+    if normalized in zip_images:
+        return normalized, zip_images[normalized]
+    normalized = unquote(normalized)
+    if normalized in zip_images:
+        return normalized, zip_images[normalized]
+    basename = PurePosixPath(normalized).name
+    for key, content in zip_images.items():
+        if PurePosixPath(key).name == basename:
+            return key, content
+    return None
+
+
+def _normalize_mineru_bbox(raw: object) -> BBox | None:
+    """将 MinerU 原始 ``0~1000``（或已是归一化）四元组坐标归一化为合法 ``[0, 1]`` 边界框。"""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(v) for v in raw)
+    except (TypeError, ValueError):
+        return None
+    if max(abs(x0), abs(y0), abs(x1), abs(y1)) > 1.0:
+        x0, y0, x1, y1 = x0 / 1000.0, y0 / 1000.0, x1 / 1000.0, y1 / 1000.0
+    x0 = round(min(1.0, max(0.0, x0)), 4)
+    y0 = round(min(1.0, max(0.0, y0)), 4)
+    x1 = round(min(1.0, max(0.0, x1)), 4)
+    y1 = round(min(1.0, max(0.0, y1)), 4)
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _clean_mineru_text(text: str) -> str:
+    """统一换行符并剔除不可见控制字符与孤立代理项。"""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _CONTROL_ARTIFACTS.sub("", cleaned).strip()
+
+
+def _safe_alt_text(caption_hint: str, ref_path: str) -> str:
+    """清理图注文本中的换行与方括号，生成安全的 Markdown 图片替代描述（最长 160 字符）。"""
+    cleaned = " ".join(caption_hint.split()).replace("[", "(").replace("]", ")")
+    if cleaned:
+        return cleaned[:160]
+    return ref_path.rsplit("/", 1)[-1]
+
+
+def _join_text_items(value: object) -> str:
+    """将字符串或字符串列表形式的图注/表注/脚注合并为换行分隔文本。"""
+    if isinstance(value, str):
+        return _clean_mineru_text(value)
+    if isinstance(value, Sequence):
+        parts = [_clean_mineru_text(str(item)) for item in value if item is not None and _clean_mineru_text(str(item))]
+        return "\n".join(parts)
+    return ""
+
+
+_SAFE_IMAGE_NAME = re.compile(r"^[a-zA-Z0-9_]+\.(?:jpg|png)\Z")
+
+_CONTROL_ARTIFACTS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\ud800-\udfff\ufeff\ufffe\uffff]")
+
+_IN_PROGRESS_STATES = frozenset({"waiting-file", "pending", "running", "converting"})
+
+_DECORATIVE_BLOCK_TYPES = frozenset({"header", "footer", "page_number", "aside_text", "page_footnote", "discarded"})
+
+_MAX_ZIP_EXPANDED_BYTES = 256 * 1024 * 1024

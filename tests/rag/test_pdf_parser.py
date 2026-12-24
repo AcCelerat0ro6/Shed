@@ -974,7 +974,7 @@ def test_inline_guard_tracks_html_and_fences_in_document_order():
 ])
 def test_literal_code_tags_cannot_consume_visible_images(markup):
     uri = "data:image/png;base64," + base64.b64encode(_raster((10, 70, 160))).decode()
-    assert has_unresolved_inline_image(markup.format(image=f"![real]({uri})"))
+    assert has_unresolved_inline_image(markup.format(image=f"![real]({uri})"), plain_pdf=True)
 
 
 def test_inline_code_uses_the_first_delimiter_in_a_paragraph():

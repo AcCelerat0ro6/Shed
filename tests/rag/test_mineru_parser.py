@@ -118,6 +118,23 @@ def test_settings_default_and_priority(tmp_path, monkeypatch):
     assert "sk-secret-token" not in repr(opts)
 
 
+def test_configured_env_file_is_explicit_and_does_not_override_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHED_RAG_ENV_FILE", "relative.env")
+    with pytest.raises(ValueError, match="SHED_RAG_ENV_FILE"):
+        PDFParserSettings.from_env()
+    assert PDFParserSettings.from_env({}) == PDFParserSettings()
+    assert RagSettings.from_env({}).pdf_parser == PDFParserSettings()
+    monkeypatch.setenv("PDF_PARSER_BACKEND", "mineru")
+    assert PDFParserSettings.from_env(auto_discover=False).backend == "mineru"
+    monkeypatch.setenv("SHED_RAG_ENV_FILE", str(tmp_path / "missing.env"))
+    with pytest.raises(FileNotFoundError):
+        PDFParserSettings.from_env()
+    explicit = tmp_path / "explicit.env"
+    explicit.write_text("MINERU_MODEL_VERSION=pipeline\n", encoding="utf-8")
+    monkeypatch.delenv("MINERU_MODEL_VERSION", raising=False)
+    assert PDFParserSettings.from_env(env_file=explicit).mineru.model_version == "pipeline"
+
+
 def test_settings_validation_errors():
     with pytest.raises(ValueError, match="PDF_PARSER_BACKEND"):
         PDFParserSettings.from_env({"PDF_PARSER_BACKEND": "unknown"})
