@@ -6,9 +6,9 @@
 
 ## 1. 目标形态与核心原则
 
-目标是在 **Shed 底座**上融合 **WeKnora 多模态 RAG 检索引擎** 与 **PaperAgent 的学术阅读体验及防幻觉机制**，形成：
+目标是在 **Shed 底座**上构建**多模态 RAG 检索引擎**与**学术阅读交互及防幻觉引文闭环**，形成：
 
-> **Shed Agent Harness（大脑 + 上下文 + 多模态/MCP 底座） + WeKnora 纯检索内核（ES 8 + PG 图文混排） + PaperAgent 阅读交互与严谨引文闭环**
+> **Shed Agent Harness（大脑 + 上下文 + 多模态/MCP 底座） + 多模态纯检索内核（ES 8 + PG 图文混排） + 学术阅读交互与严谨引文闭环**
 
 ### 三条铁律
 1. **职责零重叠（杜绝双大脑打架）**：对话历史、KV-Cache 上下文管理、记忆、多轮规划与流式生成全部归 `shed_core`；`src/shed_agent/RAG/` 收敛为无状态、高精度的**多模态证据检索引擎**，通过 `Tool` + 多模态 `ToolResult` + `Hook` 嵌入 Harness。
@@ -17,9 +17,9 @@
 
 ---
 
-## 2. WeKnora 11 个阶段的取舍与归属
+## 2. 检索问答 11 个阶段的取舍与归属
 
-对照 `src/shed_agent/RAG/type/chatmanage.py` 的 `EventType` 与 `session_knowledge_qa.py`：
+对照 `src/shed_agent/RAG/type/chatmanage.py` 的 `EventType` 与 `src/shed_agent/RAG/chat_pipeline/session_knowledge_qa.py`：
 
 | 阶段 | 决策 | 归属与改造说明 |
 | :--- | :---: | :--- |

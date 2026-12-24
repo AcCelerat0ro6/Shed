@@ -1,6 +1,6 @@
 # 文献入库后台 Worker
 
-调用方在 [`import_document()`](../src/shed_agent/RAG/knowledge_process.py) 返回后即可退出。独立的 `shed-rag-worker` 进程负责解析、索引、图片处理、摘要、问题和知识库画像。`shed --profile research` 仍使用只读检索容器。切换或关闭聊天会话不会停止 Worker。
+调用方在 [`import_document()`](../src/shed_agent/RAG/indexing/knowledge_process.py) 返回后即可退出。独立的 `shed-rag-worker` 进程负责解析、索引、图片处理、摘要、问题和知识库画像。`shed --profile research` 仍使用只读检索容器。切换或关闭聊天会话不会停止 Worker。
 
 ## 启动与升级
 
@@ -26,7 +26,7 @@ $env:SHED_RAG_ENV_FILE = (Resolve-Path -LiteralPath .env).Path
 uv run --extra rag shed-rag-worker status
 ```
 
-已打开的其他终端和 IDE 需要重启才能继承用户环境。配置文件内容变更后需重新创建服务或重启 Worker。显式 `--env-file` 或 Python 的 `env_file` 优先于 `SHED_RAG_ENV_FILE`，只加载选中的一份文件，进程中已有的同名配置优先。指定文件不可读时启动报错。两者都未设置时，Worker CLI 仅读取进程环境，直接调用 `KnowledgeService()` 或 `RagSettings.from_env()` 仍会查找项目 `.env`。只读检索宿主保留原有的[工作区信任规则](research_runtime_factory.md)。
+已打开的其他终端和 IDE 需要重启才能继承用户环境。配置文件内容变更后需重新创建服务或重启 Worker。显式 `--env-file` 或 Python 的 `env_file` 优先于 `SHED_RAG_ENV_FILE`，只加载选中的一份文件，进程中已有的同名配置优先。指定文件不可读时启动报错。两者都未设置时，Worker CLI 仅读取进程环境，直接调用 `KnowledgeService()` 或 `RagSettings.from_env()` 仍会查找项目 `.env`。只读检索宿主保留工作区信任隔离规则（默认仅在受信工作区根目录额外读取 `.env`）。
 
 `run` 和 `drain` 会将选定配置文件中的以下设置临时补入进程环境，供直接调用 `os.getenv()` 的下游模块读取。已有环境变量保持不变，退出时清理本次补入的值。嵌入 API `build_rag_worker()` 不修改宿主环境。
 
@@ -121,14 +121,14 @@ uv run --extra rag shed-rag-worker run --env-file .env --queues multimodal --con
 
 ## 事务、唤醒和故障恢复
 
-1. 导入事务写入文献和首条任务。文档服务完成正文索引后，[`finalize_and_dispatch`](../src/shed_agent/RAG/document_repository.py) 原子保存文献状态、图片归属、计数和下游消息。没有待处理图片时直接投递后处理。
-2. 每张图按批次和图片序号结算。最后一张通过 [`enqueue_after_images`](../src/shed_agent/RAG/chunk_tasks.py) 在一次数据库操作中删除归零的计数器并入队。PostgreSQL 计数器异常交给消费者重试，避免提前生成摘要。
-3. [后处理服务](../src/shed_agent/RAG/knowledge_post_process.py) 在具备索引通道且启用问题生成时，每批最多选 20 个可提问的正文块。例如 43 块加一条摘要会产生四个子任务。投递和登记 `rag_post_process_slots` 在同一事务内完成。每个槽位按文献、解析代次和槽位名结算一次，最后一个结算后文献进入 `completed`。知识库画像按 30 秒窗口合并，独立于文献完成条件。
+1. 导入事务写入文献和首条任务。文档服务完成正文索引后，[`finalize_and_dispatch`](../src/shed_agent/RAG/indexing/document_repository.py) 原子保存文献状态、图片归属、计数和下游消息。没有待处理图片时直接投递后处理。
+2. 每张图按批次和图片序号结算。最后一张通过 [`enqueue_after_images`](../src/shed_agent/RAG/indexing/chunk_tasks.py) 在一次数据库操作中删除归零的计数器并入队。PostgreSQL 计数器异常交给消费者重试，避免提前生成摘要。
+3. [后处理服务](../src/shed_agent/RAG/post_process/knowledge_post_process.py) 在具备索引通道且启用问题生成时，每批最多选 20 个可提问的正文块。例如 43 块加一条摘要会产生四个子任务。投递和登记 `rag_post_process_slots` 在同一事务内完成。每个槽位按文献、解析代次和槽位名结算一次，最后一个结算后文献进入 `completed`。知识库画像按 30 秒窗口合并，独立于文献完成条件。
 4. [触发器](../src/shed_agent/RAG/chunk_schema.sql) 只通知已到期、无租约且未归档的消息。立即归还任务会在提交后唤醒消费者，延迟重试和延迟画像由到期后的轮询领取。事务回滚不会产生通知。通知只含队列名，同一事务的同名通知可以合并。消费者继续从 `rag_tasks` 用 `FOR UPDATE SKIP LOCKED` 领取消息。**已经安装旧触发器的库也要重跑 `chunk_schema.sql`**，才能更新函数逻辑。
 5. [监听器](../src/shed_agent/RAG/worker/postgres.py) 占用池中一条会话连接。连接池应为普通查询保留容量，建议直连 PostgreSQL 或使用会话池。连接池上限为 1 时只轮询。监听中断后按 1 至 30 秒退避重连，每次注册成功后补扫所有已启用队列。跨 schema 收到同名通知至多触发一次额外查表。
 6. `--poll-seconds 5` 为默认空闲轮询间隔，覆盖延迟任务、重试、通知丢失和租约过期。缺少通知触发器时仍可轮询。短暂的数据库连接或事务冲突会退避重试。未知异常会由协程组上抛并使进程非零退出。
 
-[业务消费者](../src/shed_agent/RAG/document_tasks.py) 保留各自的超时、确认、重试和归档策略。交付语义为至少一次。PostgreSQL 与 ES 的写入之间没有分布式事务，模型调用也可能因崩溃或重试而重复。更多细节见[分块入库说明](../src/shed_agent/RAG/process_chunks.md)。
+[业务消费者](../src/shed_agent/RAG/indexing/document_tasks.py) 保留各自的超时、确认、重试和归档策略。交付语义为至少一次。PostgreSQL 与 ES 的写入之间没有分布式事务，模型调用也可能因崩溃或重试而重复。更多细节见[分块入库说明](../src/shed_agent/RAG/process_chunks.md)。
 
 进入消费阶段后，第一次 Ctrl+C 或 SIGTERM 停止新一轮领取并唤醒空闲协程。`run` 默认等待 60 秒，可用 `--shutdown-seconds` 调整。超时后取消在途消费者，等待归还租约、回滚和心跳清理，再关闭容器。监听连接的获取、注册、取消监听和归还各有 10 秒超时。取消监听失败时丢弃连接，停机期间清理报错也不会触发重连。硬退出后由下一个 Worker 回收过期租约，默认文档租约最长可达 2 小时加 30 秒。不要在启动时批量清除租约。
 
@@ -159,20 +159,20 @@ FROM rag_tasks WHERE failure IS NOT NULL ORDER BY id DESC LIMIT 20;
 
 ## 测试和嵌入
 
-[Worker 测试](../tests/rag/test_rag_worker.py) 使用独立 PostgreSQL schema。指定 `RAG_TEST_POSTGRES_DSN` 后会运行事务回滚、连接重建、取消归还、无触发器轮询和五队列交接。图文模型和索引 HTTP 使用测试替身。PDF 样例存在时会实际运行 PyMuPDF。另提供独立的 Elasticsearch 8 测试服务并设置 `RAG_TEST_ELASTICSEARCH_ADDR`，可运行[真实关键词索引与引文回归](../tests/rag/test_research_runtime.py)。测试会创建并清理临时 schema 和索引，请使用专用测试环境。
+[Worker 测试](../tests/rag/test_rag_worker.py) 使用独立 PostgreSQL schema。指定 `RAG_TEST_POSTGRES_DSN` 后会运行事务回滚、连接重建、取消归还、无触发器轮询和五队列交接。图文模型和索引 HTTP 使用测试替身。PDF 样例存在时会实际运行 PyMuPDF。测试会创建并清理临时 schema，请使用专用测试环境。
 
 ```powershell
-uv run --extra rag pytest tests/rag/test_rag_worker.py tests/rag/test_rag_worker_failures.py tests/rag/test_research_runtime.py
+uv run --extra rag pytest tests/rag/test_rag_worker.py tests/rag/test_rag_worker_failures.py
 ```
 
 ### PostgreSQL 与 Elasticsearch 8 联调
 
 先将 `RAG_TEST_POSTGRES_DSN` 设为测试数据库连接串，再将 `RAG_TEST_ELASTICSEARCH_ADDR` 设为测试集群地址，例如本机的 `http://127.0.0.1:9200`。启用基本认证时，通过进程环境传入 `RAG_TEST_ELASTICSEARCH_USERNAME` 和 `RAG_TEST_ELASTICSEARCH_PASSWORD`。地址中不要包含用户名和密码。用例不会自动取用业务库的凭据或索引名。
 
-以下命令运行五项真实双存储测试，覆盖文档写入、关键词和向量召回、取消清理、图片重投以及论文第 8 页表 2 的引文定位。模型响应由测试替身提供。每项测试使用随机 `rag_test_<UUID>` 索引，写入与检索使用同一组测试凭据。
+以下命令运行真实双存储测试，覆盖文档写入、关键词和向量召回、取消清理以及图片重投。模型响应由测试替身提供。每项测试使用随机 `rag_test_<UUID>` 索引，写入与检索使用同一组测试凭据。
 
 ```powershell
-uv run --extra rag pytest -v -k "test_live_" tests/rag/test_research_runtime.py src/shed_agent/RAG/test_process_document.py src/shed_agent/RAG/test_process_chunks.py src/shed_agent/RAG/test_image_multimodal.py src/shed_agent/RAG/test_image_task_handler.py
+uv run --extra rag pytest -v -k "test_live_" src/shed_agent/RAG/tests/test_process_document.py src/shed_agent/RAG/tests/test_process_chunks.py src/shed_agent/RAG/tests/test_image_multimodal.py src/shed_agent/RAG/tests/test_image_task_handler.py
 ```
 
 ### 嵌入其他宿主

@@ -1,6 +1,6 @@
 # 文档转换
 
-`KnowledgeService.convert` 对应 WeKnora 的同名阶段。每次调用读取一份原件，返回已有的 `ReadResult`。支持 PDF、MD 和 Markdown 扩展名。PDF 会通过现有的 `PDFDocReader.read` 上传到 MinerU Cloud，凭据由 `MINERU_API_TOKEN` 提供。Markdown 在本地解码，不调用云端。
+`KnowledgeService.convert` 是 Shed 文献入库链路中的文档转换阶段。每次调用读取一份原件，返回标准化的 `ReadResult`，支持 `.pdf`、`.md` 与 `.markdown` 扩展名。PDF 默认通过 `PDFDocReader.read` 调用 MinerU Cloud 解析（凭据由 `MINERU_API_TOKEN` 提供），也可按规则或环境变量切换至本地 PyMuPDF；Markdown 直接在本地解码，不调用云端。
 
 ## 本地调用
 
@@ -29,17 +29,17 @@ async def convert_paper(path: Path):
 
 ## 配置与重试
 
-- 新建知识库按 WeKnora 的 `config.yaml` 取分块大小 512、重叠 50。显式空的 `ChunkingConfig()` 由分块器补为 512、80。父子块默认大小为 4096 和 384。
+- 新建知识库默认采用分块大小 512、重叠 50；显式传入空 `ChunkingConfig()` 时由分块器补齐为 512、80；父子块默认大小为 4096 和 384。
 - `KnowledgeService` 和 Worker 共用 `PDFParserSettings`。默认使用 MinerU Cloud 的 `vlm`，不指定语言，不强制 OCR，开启公式与表格识别。每 2 秒轮询一次，MinerU 超时为 600 秒，外层 DocReader 调用上限仍为 1800 秒。通过 `PDF_PARSER_BACKEND=pymupdf` 可切换到本地解析。
 - 用 `apply_knowledge_process_overrides(kb, paper, overrides)` 校验并更新内存中的文档元数据。文档级 `parser_engine_overrides` 优先于服务级同名参数。重解析前可调用 `service.preflight_reparse_engine(paper, config)` 检查路由和参数，此操作不会检查云端可用性。
 - 默认只更新内存中的 `Knowledge`。已有文档行可使用 `repo = PostgresKnowledgeRepository(pool)`、`paper = await repo.get_knowledge_by_id(id)` 和 `KnowledgeService(repo=repo)`。旧任务在写失败状态时会核对知识库、路径、哈希和当前状态。
-- 解析器明确拒绝文档时，转换返回 `None` 并记录失败。已取消、已完成或原件已替换的任务也返回 `None`，保留当前状态。读取或调用异常会抛出 `DocReaderError`。直接调用默认是最后一次，队列重试时传 `is_last_retry=False` 并复用相同的 `attempt`，到最后一次再传 `True`。WeKnora 文件任务通常最多重试 3 次。
+- 解析器明确拒绝文档时，转换返回 `None` 并记录失败。已取消、已完成或原件已替换的任务也返回 `None`，保留当前状态。读取或调用异常会抛出 `DocReaderError`。直接调用默认是最后一次，队列重试时传 `is_last_retry=False` 并复用相同的 `attempt`，到最后一次再传 `True`（默认文件任务最多重试 3 次）。
 
 ## 图片解析与本地存储
 
 `convert()` 保留原有的 `ReadResult` 返回值。分块前调用 `await service.resolve_images(result)`，它会返回 `ResolvedDocument`。传给分块器的是 `markdown_content`，原件定位使用同一对象的 `source_index` 和 `source_blocks`。所有已保存图片在 `images`，OCR 和图注任务只使用 `multimodal_images`。
 
-已有 `ReadResult` 的调用方也可以直接使用与 WeKnora 的 `ResolveAndStore` 对应的接口。
+已有 `ReadResult` 的调用方也可以直接调用 `ImageResolver.resolve_and_store` 完成内联图片解析与落盘：
 
 ```python
 from shed_agent.RAG import ImageResolver, LocalFileService
