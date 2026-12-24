@@ -1,14 +1,10 @@
 """学术文献深度调研助手多模态 RAG 顶层聚合包。
 
-本包为 Shed 文献深度调研助手提供文献转换、自适应分块、多模态混合检索与流水线编排能力：
-1. **自适应分块引擎**（``chunker``）：文档结构画像、三级自适应切分、保护区间与父子双层索引；
-2. **文献转换基础层**（``ingest``）：统一 ``DocReader``、MinerU/PyMuPDF 双引擎、内联图片事务转存与 ``SourceIndex``；
-3. **多模态混合检索与重排**（``retrieval``）：多库并发扇出、向量/BM25/图像召回、RRF 融合与多模态重排；
-4. **核心领域契约类型**（``type`` 及向后兼容的 ``types``）；
-5. **顶层运行装配、配置与提示词**（``container`` / ``settings`` / ``prompts`` / ``common``）；
-6. **流水线编排与问答旁路**（``chat_pipeline``）。
+本包为 Shed 文献深度调研助手提供端到端的多模态文献入库、自适应分块、图表 SmartOCR 理解、
+文献摘要/派生问题后处理、多库混合检索重排与编排流水线能力。
 """
 
+# 1. 文献自适应分块引擎（chunker）
 from .chunker import (
     ChildChunk,
     Chunk,
@@ -34,6 +30,8 @@ from .chunker import (
     split_with_diagnostics,
     use_splitter_backend,
 )
+
+# 2. 文献转换基础层与入库配置（ingest）
 from .ingest import (
     AmbiguousInlineImageError,
     DocReader,
@@ -55,12 +53,10 @@ from .ingest import (
 )
 from .ingest.knowledge import (
     DocumentProcessPayload,
-    Knowledge,
     KnowledgeRepository,
     ParseStatus,
-    PostgresKnowledgeRepository,
 )
-from .ingest.knowledge_process import DocReaderError, DocReaderErrorCode, KnowledgeService
+from .ingest.knowledge_process import DocReaderError, DocReaderErrorCode
 from .ingest.knowledge_process_config import (
     ChunkingConfig,
     EffectiveProcessConfig,
@@ -80,7 +76,8 @@ from .ingest.knowledge_process_config import (
     resolve_file_import_process_config,
     resolve_process_config,
 )
-from .retrieval.elasticsearch_repository import ElasticsearchRetrieveRepository
+
+# 3. 多模态混合检索、重排与存储引擎（retrieval）
 from .retrieval.embedder import Embedder, EmbedderPooler, ImageEmbedder
 from .retrieval.engine_factory import ElasticsearchStore, open_elasticsearch
 from .retrieval.hybrid_search import HybridSearchRecall
@@ -221,6 +218,8 @@ from .retrieval.search_result_repository import (
     SearchResultRepository,
 )
 from .retrieval.store_engine_registry import StoreEngineRegistry
+
+# 4. 领域契约类型（type）
 from .type.chatmanage import (
     PIPELINES,
     ChatManage,
@@ -267,7 +266,8 @@ from .type.rerank import (
     RetrievalResult,
     is_rerank_enabled,
 )
-from .container import RagContainer, open_rag_container
+
+# 5. 环境配置与提示词模板
 from .prompts import RagPrompts
 from .settings import (
     ElasticsearchSettings,
@@ -277,6 +277,8 @@ from .settings import (
     PostgresSettings,
     RagSettings,
 )
+
+# 6. 流水线编排与问答旁路服务（chat_pipeline）
 from .chat_pipeline import (
     ERR_GET_CHAT_MODEL,
     ERR_GET_HISTORY,
@@ -324,11 +326,202 @@ from .chat_pipeline.qa_resolution import (
 )
 from .chat_pipeline.session_knowledge_qa import KnowledgeQAService, TurnGuard, build_qa_pipeline
 
+# 7. 文献入库编排、分块持久化与多通道写入索引（indexing）
+from .indexing.chunk_index import (
+    CompositeIndexEngine,
+    IndexEngineResolver,
+    IndexRepository,
+    IndexWriter,
+    KeywordsVectorHybridRetrieveEngineService,
+    PrecomputedVectorWriter,
+    sanitize_for_embedding,
+)
+from .indexing.chunk_models import (
+    Knowledge,
+    ParsedChunk,
+    ParsedImage,
+    ParsedParentChunk,
+    ProcessChunksOptions,
+    StoredChunk,
+    split_document,
+)
+from .indexing.chunk_repository import (
+    ChunkRepository,
+    ImageChunkRepository,
+    IndexingKnowledgeRepository,
+    PostgresChunkRepository,
+    PostgresKnowledgeRepository,
+    install_chunk_schema,
+)
+from .indexing.chunk_tasks import (
+    ImageDelivery,
+    ImageMultimodalPayload,
+    ImageTaskQueue,
+    KnowledgePostProcessPayload,
+    LocalTaskQueue,
+    PostgresTaskQueue,
+    QueuedTask,
+    TaskDelivery,
+    TaskQueue,
+    WorkerQueue,
+    build_image_multimodal_payloads,
+    enqueue_image_multimodal_tasks,
+    enqueue_knowledge_post_process_task,
+    image_chunk_owner,
+)
+from .indexing.document_normalization import normalize_html_tables
+from .indexing.document_repository import DocumentKnowledgeBaseRepository, PostgresDocumentRepository
+from .indexing.document_sources import resolve_remote_images
+from .indexing.document_tasks import (
+    DOCUMENT_MAX_RETRY,
+    DOCUMENT_PROCESS_TIMEOUT,
+    DOCUMENT_QUEUE,
+    DOCUMENT_TASK_TYPE,
+    SkipDocumentRetry,
+    build_document_task,
+    decode_document_task,
+    enqueue_document_process_task,
+)
+from .indexing.elasticsearch_repository import ElasticsearchRetrieveRepository
+from .indexing.knowledge_process import KnowledgeService, finalize_indexed_knowledge_state
+
+# 8. 图表多模态理解与自适应 SmartOCR（multimodal）
+from .multimodal.image_attrs import (
+    build_image_attrs_prompt,
+    build_vlm_ocr_prompt,
+    decide_ocr,
+    parse_image_attrs_response,
+)
+from .multimodal.image_multimodal import (
+    ImageExtractionError,
+    ImageKnowledgeBaseRepository,
+    ImageKnowledgeRepository,
+    ImageMultimodalService,
+    ImageProcessResult,
+    InvalidSourceImageError,
+    PipelineResolver,
+    SkipImageRetry,
+    is_permanent_vlm_failure,
+)
+from .multimodal.image_pipeline_smartocr import (
+    Captioner,
+    ImagePreprocessor,
+    OCRer,
+    SmartOCRPipeline,
+    SmartOCRResult,
+    SmartOCRSettings,
+    TruncatedCompletionError,
+)
+from .multimodal.ocr_sanitizer import OCRValidationError, sanitize_ocr_text, validate_ocr_text
+
+# 9. 文献后处理增强、共享知识库仓储与顶层运行装配容器（post_process / container）
+from .post_process.knowledge_post_process import KnowledgePostProcessService, SkipPostProcessRetry
+from .post_process.post_process_models import (
+    AutoTagConfig,
+    ChatModel,
+    FAQConfig,
+    KnowledgeBaseProfileConfig,
+    KnowledgeBaseProfilePayload,
+    PostProcessKnowledgeBase,
+    PostProcessKnowledgeBaseRepository,
+    PostProcessModelService,
+    PostProcessRepository,
+    QuestionGenerationPayload,
+    ShedPostProcessModels,
+    SummaryGenerationPayload,
+)
+from .post_process.post_process_repository import PostgresKnowledgeBaseRepository, PostgresPostProcessRepository
+from .container import RagContainer, open_rag_container
+
 __all__ = [
+    "Captioner",
+    "ImageChunkRepository",
+    "ImageDelivery",
+    "ImageExtractionError",
+    "ImageKnowledgeBaseRepository",
+    "ImageKnowledgeRepository",
+    "ImageMultimodalService",
+    "ImagePreprocessor",
+    "ImageProcessResult",
+    "ImageTaskQueue",
+    "InvalidSourceImageError",
+    "OCRValidationError",
+    "OCRer",
+    "PipelineResolver",
+    "PrecomputedVectorWriter",
+    "SkipImageRetry",
+    "SmartOCRPipeline",
+    "SmartOCRResult",
+    "SmartOCRSettings",
+    "TruncatedCompletionError",
+    "build_image_attrs_prompt",
+    "build_image_multimodal_payloads",
+    "build_vlm_ocr_prompt",
+    "decide_ocr",
+    "is_permanent_vlm_failure",
+    "parse_image_attrs_response",
+    "sanitize_ocr_text",
+    "validate_ocr_text",
+    "ChunkRepository",
+    "CompositeIndexEngine",
+    "ImageMultimodalPayload",
+    "IndexEngineResolver",
+    "IndexRepository",
+    "IndexWriter",
+    "IndexingKnowledgeRepository",
+    "KeywordsVectorHybridRetrieveEngineService",
+    "KnowledgePostProcessPayload",
+    "KnowledgePostProcessService",
+    "SkipPostProcessRetry",
+    "AutoTagConfig",
+    "FAQConfig",
+    "KnowledgeBaseProfileConfig",
+    "KnowledgeBaseProfilePayload",
+    "PostProcessKnowledgeBase",
+    "PostProcessKnowledgeBaseRepository",
+    "PostProcessRepository",
+    "PostProcessModelService",
+    "ShedPostProcessModels",
+    "ChatModel",
+    "QuestionGenerationPayload",
+    "SummaryGenerationPayload",
+    "PostgresKnowledgeBaseRepository",
+    "PostgresPostProcessRepository",
+    "TaskDelivery",
+    "WorkerQueue",
+    "LocalTaskQueue",
+    "ParsedChunk",
+    "ParsedImage",
+    "ParsedParentChunk",
+    "PostgresChunkRepository",
+    "PostgresTaskQueue",
+    "ProcessChunksOptions",
+    "QueuedTask",
+    "StoredChunk",
+    "TaskQueue",
+    "enqueue_image_multimodal_tasks",
+    "enqueue_knowledge_post_process_task",
+    "finalize_indexed_knowledge_state",
+    "image_chunk_owner",
+    "install_chunk_schema",
+    "sanitize_for_embedding",
+    "split_document",
     "ChunkingConfig",
     "DocReaderError",
     "DocReaderErrorCode",
     "DocumentProcessPayload",
+    "DocumentKnowledgeBaseRepository",
+    "PostgresDocumentRepository",
+    "DOCUMENT_MAX_RETRY",
+    "DOCUMENT_PROCESS_TIMEOUT",
+    "DOCUMENT_QUEUE",
+    "DOCUMENT_TASK_TYPE",
+    "SkipDocumentRetry",
+    "build_document_task",
+    "decode_document_task",
+    "enqueue_document_process_task",
+    "normalize_html_tables",
+    "resolve_remote_images",
     "EffectiveProcessConfig",
     "FileType",
     "ImageActionsConfig",

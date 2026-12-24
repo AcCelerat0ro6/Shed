@@ -54,7 +54,7 @@ from shed_agent.RAG.chat_pipeline import (
     PluginWebFetch,
 )
 from shed_agent.RAG.chat_pipeline.rerank import ChunkImageReader, RerankKnowledgeBaseService
-from shed_agent.RAG.chat_pipeline.search import TargetSearchService
+from shed_agent.RAG.chat_pipeline.search import TargetSearchService, embedding_anchor
 from shed_agent.RAG.chat_pipeline.web_search import WebSearchService
 from shed_agent.RAG.retrieval.image_evidence import (
     MAX_CONTEXT_IMAGES,
@@ -696,24 +696,29 @@ class SearchPapersRuntime:
 
     async def _maybe_precompute_semantic_embedding(
         self,
-        primary_kb_id: str,
+        targets: Sequence[SearchTarget],
         semantic_query: str,
         keyword_query_en: str,
     ) -> tuple[float, ...] | None:
         """零改动双语检索关键步骤：中文提问时预先用 `query` 算向量，令 `query_text` 专供英文 BM25。"""
         if not self.config.bilingual_precompute_embedding or self.config.disable_vector_match:
             return None
-        if not primary_kb_id or semantic_query == keyword_query_en:
+        if not targets or semantic_query == keyword_query_en:
             return None
         if self.search_service is None or not isinstance(self.search_service, TargetSearchService):
             return None
+        kb_ids = tuple(target.knowledge_base_id for target in targets)
         try:
-            vector = await self.search_service.get_query_embedding(primary_kb_id, semantic_query)
+            rows = await self.search_service.get_knowledge_bases_by_ids(kb_ids)
+            anchor = embedding_anchor(targets, {kb.id: kb for kb in rows if kb is not None})
+            if anchor is None:
+                return None
+            vector = await self.search_service.get_query_embedding(anchor, semantic_query)
             return tuple(vector) if vector else None
         except Exception:
             logger.warning(
-                "search_papers bilingual query embedding precompute failed for kb=%s; delegating to pipeline fallback",
-                primary_kb_id,
+                "search_papers bilingual query embedding precompute failed for kbs=%s; delegating to pipeline fallback",
+                kb_ids,
                 exc_info=True,
             )
             return None
@@ -1114,11 +1119,9 @@ class SearchPapersRuntime:
                 },
             )
 
-        primary_kb_id = targets[0].knowledge_base_id if targets else (effective_kb_ids[0] if effective_kb_ids else "")
-
         # 4. 零改动双语混合检索：中文查询预算向量，英文直译走 query_text 供 ES BM25 与精排使用
         precomputed_embedding = await self._maybe_precompute_semantic_embedding(
-            primary_kb_id, normalized_query, effective_en
+            targets, normalized_query, effective_en
         )
         search_params = SearchParams(
             query_text=effective_en,
