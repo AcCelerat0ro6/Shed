@@ -39,6 +39,7 @@ from shed_agent.session_ops import (
     compute_session_usage,
     estimate_model_cost,
 )
+from shed_agent.research_runtime import ResearchBackend
 from shed_agent.settings import Settings, load_settings
 from shed_agent.tools import create_default_research_runtime
 from shed_agent.tracer import DebugEventTracer
@@ -90,6 +91,10 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
         self.is_shutting_down = False
         self._write_lock = threading.Lock()
         self._prompt_lock = asyncio.Lock()
+        self._switch_lock = asyncio.Lock()
+        self._generation = 0
+        self._close_task: asyncio.Task[None] | None = None
+        self._research_backend: ResearchBackend | None = None
         self._is_prompt_running = False
         self._active_prompt_task: asyncio.Task[Any] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -213,14 +218,24 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
         workspace_path: Path,
         settings: Settings | None,
         params: dict[str, Any],
-    ) -> Any:
-        """解析研究模式检索运行时：优先外部注入，次之自定义工厂，默认装配开箱可用懒加载运行时。"""
+    ) -> tuple[Any, bool]:
+        """返回运行时及其是否由当前 Agent 负责清理。"""
         runtime = self._search_papers_runtime
         if runtime is None and callable(self._research_runtime_factory):
-            runtime = self._research_runtime_factory(workspace_path, settings, params)
-        if runtime is None:
-            runtime = create_default_research_runtime(workspace_path, settings, params)
-        return runtime
+            try:
+                runtime = self._research_runtime_factory(workspace_path, settings, params)
+            except Exception:
+                raise ValueError("Check the configured research_runtime_factory.") from None
+        if runtime is not None:
+            return runtime, False
+        if self._research_backend is None:
+            self._research_backend = ResearchBackend(
+                workspace_path, paths=self.paths, project_trust=settings.project_trust if settings else "ask",
+            )
+        return create_default_research_runtime(
+            workspace_path, settings, params, backend=self._research_backend,
+            citations_enabled=bool(params.get("citations_enabled", True)),
+        ), True
 
     def _build_agent(
         self,
@@ -256,23 +271,27 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             merged_research_opts["language"] = str(req_params["language"])
         if "citations_enabled" in req_params:
             merged_research_opts["citations_enabled"] = bool(req_params["citations_enabled"])
-        for kb_key in ("kb_ids", "kbIds", "research_kb_ids", "researchKbIds"):
-            if kb_key in req_params:
-                merged_research_opts[kb_key] = req_params[kb_key]
+        kb_keys = ("kb_ids", "kbIds", "research_kb_ids", "researchKbIds")
+        if any(key in req_params for key in kb_keys):
+            # 同一配置的不同拼写必须整体替换，否则切库时会把旧库并入新范围。
+            for key in kb_keys:
+                merged_research_opts.pop(key, None)
+            merged_research_opts.update((key, req_params[key]) for key in kb_keys if key in req_params)
         self._research_options = merged_research_opts
 
         runtime = None
+        owns_runtime = False
         citation_registry = None
         scope_hook = None
+        self._active_reader_context = None
         if effective_profile == "research" or self._search_papers_runtime is not None:
-            runtime = self._resolve_research_runtime(workspace_path, settings, merged_research_opts)
+            runtime, owns_runtime = self._resolve_research_runtime(workspace_path, settings, merged_research_opts)
             citation_registry = CitationRegistry(on_citations=self._emit_citations_notification)
             runtime.citation_registry = citation_registry
             initial_reader = self._parse_reader_context(
                 req_params.get("readerContext") or req_params.get("reader_context")
             )
-            if initial_reader is not None:
-                self._active_reader_context = initial_reader
+            self._active_reader_context = initial_reader
             scope_hook = PaperScopeHook(
                 paper_aliases=merged_research_opts.get("paper_aliases"),
                 tag_aliases=merged_research_opts.get("tag_aliases"),
@@ -292,6 +311,7 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             skill_dirs=skill_dirs,
             agent_profile=effective_profile,
             search_papers_runtime=runtime,
+            owns_search_runtime=owns_runtime,
             citation_registry=citation_registry,
             paper_scope_hook=scope_hook,
             reader_context=lambda: self._active_reader_context,
@@ -425,6 +445,12 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
         )
 
     async def _handle_prompt(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        if self._switch_lock.locked():
+            async with self._switch_lock:
+                pass
+        if self.is_shutting_down:
+            return self.send_response(req_id, error={"code": -32001, "message": "Server is shutting down"})
+        generation = self._generation
         if not self.agent:
             return self.send_response(
                 req_id,
@@ -470,9 +496,11 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
                 return self.send_response(req_id, result={"status": "ok", "action": "queued"})
 
         current_task = asyncio.current_task()
-        self._active_prompt_task = current_task
         try:
             async with self._prompt_lock:
+                if generation != self._generation or self.is_shutting_down:
+                    return self.send_response(req_id, result={"status": "cancelled"})
+                self._active_prompt_task = current_task
                 self._is_prompt_running = True
                 # 获取本轮执行权后再固定本轮阅读器作用域
                 turn_reader_context = (
@@ -618,15 +646,78 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
         cleared = self.agent.clear_queue()
         return self.send_response(req_id, result={"cleared": True, "count": len(cleared)})
 
-    async def _handle_shutdown(self, req_id: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _stop_prompt(self) -> None:
+        # 先让排队中的旧请求失效，防止取消活跃请求后等待者接管新会话。
+        self._generation += 1
+        active = self._active_prompt_task
+        if active is not None and active is not asyncio.current_task() and not active.done():
+            if self.agent:
+                self.agent.abort()
+            active.cancel()
+            await asyncio.gather(active, return_exceptions=True)
+
+    @staticmethod
+    async def _close_agent(agent: ShedAgent | None) -> None:
+        close = getattr(agent, "aclose", None) or getattr(agent, "close_mcp", None)
+        if close is not None:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+
+    async def _switch_session(
+        self, method: str, handler: Any, req_id: Any, params: dict[str, Any],
+    ) -> dict[str, Any]:
+        async with self._switch_lock:
+            if self.is_shutting_down:
+                return self.send_response(req_id, error={"code": -32001, "message": "Server is shutting down"})
+            await self._stop_prompt()
+            old_agent, old_backend = self.agent, self._research_backend
+            previous = self._active_profile, self._research_options, self._active_reader_context, self.settings
+            if method == "initialize":
+                self._research_backend = None
+                self._active_profile = None
+                self._research_options = {}
+                self._active_reader_context = None
+            try:
+                result = handler(req_id, params)
+                return await result if inspect.isawaitable(result) else result
+            finally:
+                if self.agent is old_agent:
+                    # 目标会话不存在或构造失败时，旧会话仍然可用。
+                    unused = self._research_backend
+                    self._research_backend = old_backend
+                    self._active_profile, self._research_options, self._active_reader_context, self.settings = previous
+                    if unused is not None and unused is not old_backend:
+                        await unused.aclose()
+                else:
+                    try:
+                        await self._close_agent(old_agent)
+                    finally:
+                        if old_backend is not None and old_backend is not self._research_backend:
+                            await old_backend.aclose()
+
+    async def _close_resources(self) -> None:
+        async with self._switch_lock:
+            await self._stop_prompt()
+            try:
+                await self._close_agent(self.agent)
+            finally:
+                try:
+                    if self._research_backend is not None:
+                        await self._research_backend.aclose()
+                finally:
+                    if self.tracer:
+                        self.tracer.close()
+                        self.tracer = None
+
+    async def aclose(self) -> None:
         self.is_shutting_down = True
-        if self.tracer:
-            self.tracer.close()
-            self.tracer = None
-        if self.agent and hasattr(self.agent, "close_mcp"):
-            close_result = self.agent.close_mcp()
-            if inspect.isawaitable(close_result):
-                await close_result
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_resources())
+        await asyncio.shield(self._close_task)
+
+    async def _handle_shutdown(self, req_id: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        await self.aclose()
         return self.send_response(req_id, result={"status": "ok"})
 
     async def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -678,6 +769,8 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             )
 
         try:
+            if method in {"initialize", "session_new", "session_resume", "session_fork", "session_clone"}:
+                return await self._switch_session(method, handler, req_id, params)
             handler_result = handler(req_id, params)
             return await handler_result if inspect.isawaitable(handler_result) else handler_result
         except Exception as e:
@@ -688,6 +781,14 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
 
     async def run_forever(self) -> None:
         """主服务循环，以异步方式按行消费 stdin 并处理请求。"""
+        try:
+            await self._read_requests()
+        finally:
+            await self.aclose()
+            if self._background_tasks:
+                await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
+
+    async def _read_requests(self) -> None:
         while not self.is_shutting_down:
             try:
                 line = await asyncio.to_thread(self.stdin.readline)
@@ -715,9 +816,10 @@ class RpcServer(SessionRpcMixin, ModelRpcMixin, SystemRpcMixin):
             task = asyncio.create_task(self.handle_request(request))
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
-
-        if self._background_tasks:
-            await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
+            if request.get("method") == "shutdown":
+                # 不再启动无法用 Task.cancel() 打断的 stdin.readline 线程。
+                await task
+                break
 
 
 async def main() -> None:

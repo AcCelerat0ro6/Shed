@@ -25,6 +25,7 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +36,7 @@ from shed_core.tools import Tool, ToolResult
 from shed_core.tools.core import truncate_tool_output
 
 from shed_agent.citations import CitationEntry, CitationRegistry
+from shed_agent.research_runtime import ResearchBackend, ResearchError
 from shed_agent.prompt import (
     SEARCH_PAPERS_PARAM_DESCRIPTIONS,
     SEARCH_PAPERS_PROMPT_GUIDELINES,
@@ -111,6 +113,22 @@ _DEGRADED_RERANK_OUTCOMES = frozenset(
 )
 
 FilterStatus = Literal["none", "applied", "no_matches", "unsupported"]
+
+
+def _retrieval_failure(
+    error: Exception, tool_call_id: str | None, kb_ids: Sequence[str], *, configured: bool = True,
+) -> ToolResult:
+    failure = ResearchError.from_exception(error)
+    return ToolResult(
+        ok=False, error=str(failure),
+        meta={
+            "tool_call_id": tool_call_id or "", "citations": {},
+            "diagnostics": {
+                "configured": configured, "hit_count": 0, "effective_kb_ids": list(kb_ids),
+                "error_code": failure.code, "retryable": failure.retryable,
+            },
+        },
+    )
 
 
 class SearchPapersArgs(BaseModel):
@@ -386,11 +404,8 @@ class SearchPapersRuntime:
             self.config = replace(
                 self.config,
                 rerank_model_id=self.config.rerank_model_id or search_service.rerank_model_id,
-                rerank_threshold=(
-                    search_service.rerank_threshold
-                    if self.config.rerank_threshold is None
-                    else self.config.rerank_threshold
-                ),
+                rerank_threshold=(search_service.rerank_threshold if self.config.rerank_threshold is None
+                                  else self.config.rerank_threshold),
             )
         self.search_service = search_service
         self.chunk_repo = chunk_repo
@@ -500,11 +515,7 @@ class SearchPapersRuntime:
             return []
         collected: list[SearchKnowledge] = []
         for kb_id in kb_ids:
-            try:
-                rows = await self.knowledge_repo.list_knowledge_by_knowledge_base_id(kb_id)  # type: ignore[union-attr]
-            except Exception:
-                logger.warning("search_papers failed to list knowledge for kb=%s", kb_id, exc_info=True)
-                continue
+            rows = await self.knowledge_repo.list_knowledge_by_knowledge_base_id(kb_id)  # type: ignore[union-attr]
             collected.extend(row for row in rows if row is not None)
         return collected
 
@@ -533,11 +544,7 @@ class SearchPapersRuntime:
         # 1. 显式 kb_ids 与 paper_ids 严格取交集，禁止越界查其他知识库
         if kb_ids and narrowed and self.knowledge_repo is not None:
             allowed_kbs = set(kb_ids)
-            try:
-                docs = await self.knowledge_repo.get_knowledge_by_ids(narrowed)
-            except Exception:
-                logger.warning("search_papers failed to verify paper_ids against kb_ids", exc_info=True)
-                docs = ()
+            docs = await self.knowledge_repo.get_knowledge_by_ids(narrowed)
             by_id = {doc.id: doc for doc in docs if doc is not None}
             in_scope: list[str] = []
             for pid in narrowed:
@@ -568,14 +575,11 @@ class SearchPapersRuntime:
                 resolved = unique_ids(await self.tag_resolver(tags, kb_ids))
                 if kb_ids and resolved and self.knowledge_repo is not None:
                     # 防止 tag_resolver 返回的 paper_id 越出显式 kb_ids 作用域
-                    try:
-                        resolved_docs = await self.knowledge_repo.get_knowledge_by_ids(resolved)
-                        allowed_kbs = set(kb_ids)
-                        resolved = unique_ids(
-                            [d.id for d in resolved_docs if d is not None and d.knowledge_base_id in allowed_kbs]
-                        )
-                    except Exception:
-                        logger.warning("search_papers failed to scope-check tag_resolver results", exc_info=True)
+                    resolved_docs = await self.knowledge_repo.get_knowledge_by_ids(resolved)
+                    allowed_kbs = set(kb_ids)
+                    resolved = unique_ids(
+                        [d.id for d in resolved_docs if d is not None and d.knowledge_base_id in allowed_kbs]
+                    )
                 if not resolved:
                     return _ScopeResolution(
                         paper_ids=(),
@@ -598,10 +602,7 @@ class SearchPapersRuntime:
             else:
                 docs: list[SearchKnowledge] = []
                 if narrowed and self.knowledge_repo is not None:
-                    try:
-                        docs = [d for d in await self.knowledge_repo.get_knowledge_by_ids(narrowed) if d is not None]
-                    except Exception:
-                        logger.warning("search_papers failed to fetch docs for tag filter", exc_info=True)
+                    docs = [d for d in await self.knowledge_repo.get_knowledge_by_ids(narrowed) if d is not None]
                 elif kb_ids:
                     docs = await self._list_kb_knowledge(kb_ids)
 
@@ -629,12 +630,9 @@ class SearchPapersRuntime:
             start_year, end_year = year_range
             candidate_docs: list[SearchKnowledge] = []
             if narrowed and self.knowledge_repo is not None:
-                try:
-                    candidate_docs = [
-                        d for d in await self.knowledge_repo.get_knowledge_by_ids(narrowed) if d is not None
-                    ]
-                except Exception:
-                    logger.warning("search_papers failed to fetch knowledge metadata for year filter", exc_info=True)
+                candidate_docs = [
+                    d for d in await self.knowledge_repo.get_knowledge_by_ids(narrowed) if d is not None
+                ]
             elif kb_ids:
                 candidate_docs = await self._list_kb_knowledge(kb_ids)
 
@@ -697,7 +695,7 @@ class SearchPapersRuntime:
         allowed_kbs = set(kb_ids)
         if paper_ids:
             if self.knowledge_repo is not None:
-                targets = await build_search_targets((), paper_ids, self.knowledge_repo)
+                targets = await build_search_targets((), paper_ids, self.knowledge_repo, strict=True)
                 if allowed_kbs:
                     targets = tuple(t for t in targets if t.knowledge_base_id in allowed_kbs)
                 if targets:
@@ -1062,9 +1060,12 @@ class SearchPapersRuntime:
             )
 
         # 2. 作用域交集与失败关闭筛选（严格区分 no_matches 与 unsupported，绝不返回范围外证据）
-        scope = await self._narrow_paper_scope(
-            effective_kb_ids, effective_paper_ids, effective_tags, year_range
-        )
+        try:
+            scope = await self._narrow_paper_scope(
+                effective_kb_ids, effective_paper_ids, effective_tags, year_range
+            )
+        except Exception as exc:
+            return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
         notices.extend(scope.notices)
 
         if scope.filter_status == "unsupported":
@@ -1113,7 +1114,7 @@ class SearchPapersRuntime:
         try:
             targets = await self._resolve_targets(effective_kb_ids, scope.paper_ids)
         except Exception as exc:
-            return ToolResult(ok=False, error=f"Failed to resolve paper search targets: {exc}")
+            return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
 
         if not targets and not effective_use_web:
             text, citations_meta, _ = self._format_evidence_and_citations(
@@ -1202,12 +1203,13 @@ class SearchPapersRuntime:
             except asyncio.CancelledError:
                 return ToolResult(ok=False, error="Tool call interrupted by user")
             except Exception as exc:
-                logger.exception("search_papers stage %s failed", stage.value)
-                return ToolResult(ok=False, error=f"Paper retrieval failed at stage '{stage.value}': {exc}")
+                return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
 
             if plugin_err is not None:
                 if plugin_err is ERR_SEARCH_NOTHING or plugin_err.error_type == ERR_SEARCH_NOTHING.error_type:
                     break
+                if plugin_err.err is not None:
+                    return _retrieval_failure(plugin_err.err, tool_call_id, effective_kb_ids)
                 return ToolResult(
                     ok=False,
                     error=f"Paper retrieval error at stage '{stage.value}': {plugin_err.description}",
@@ -1222,7 +1224,10 @@ class SearchPapersRuntime:
                 and chat.state.search_result
             ):
                 recalled_rows = [row for row in chat.state.search_result if row is not None]
-                filtered_recalled, had_year_meta = await self._filter_results_by_year(recalled_rows, year_range)
+                try:
+                    filtered_recalled, had_year_meta = await self._filter_results_by_year(recalled_rows, year_range)
+                except Exception as exc:
+                    return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
                 if not had_year_meta:
                     return self._year_filter_unsupported_result(
                         year_range=year_range,
@@ -1240,22 +1245,19 @@ class SearchPapersRuntime:
         filter_status: FilterStatus = scope.filter_status
 
         if year_range is not None and not scope.year_filtered_upfront:
-            if year_filtered_after_recall:
-                if final_results and effective_use_web:
-                    final_results, _ = await self._filter_results_by_year(final_results, year_range)
-                filter_status = "applied" if final_results else "no_matches"
-            else:
-                filtered_final, had_year_meta = await self._filter_results_by_year(final_results, year_range)
-                if had_year_meta:
-                    final_results = filtered_final
-                    filter_status = "applied" if final_results else "no_matches"
-                else:
+            if not year_filtered_after_recall or (final_results and effective_use_web):
+                try:
+                    final_results, had_year_meta = await self._filter_results_by_year(final_results, year_range)
+                except Exception as exc:
+                    return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
+                if not year_filtered_after_recall and not had_year_meta:
                     return self._year_filter_unsupported_result(
                         year_range=year_range,
                         normalized_query=normalized_query,
                         effective_en=effective_en,
                         tool_call_id=tool_call_id,
                     )
+            filter_status = "applied" if final_results else "no_matches"
 
         # 7. 提取高相关论文图表原图并完整保留每张图自身的原始 chunk_id 与 url（接合点 ①）
         extracted_images: list[_ExtractedContextImage] = []
@@ -1348,11 +1350,7 @@ class SearchPapersRuntime:
                 [row.knowledge_id for row, y in zip(rows, years, strict=True) if y is None and row.knowledge_id]
             )
             if missing_doc_ids:
-                try:
-                    docs = await self.knowledge_repo.get_knowledge_by_ids(missing_doc_ids)
-                except Exception:
-                    logger.warning("search_papers failed to fetch doc years for recalled chunks", exc_info=True)
-                    docs = ()
+                docs = await self.knowledge_repo.get_knowledge_by_ids(missing_doc_ids)
                 doc_years = {
                     doc.id: year
                     for doc in docs
@@ -1417,15 +1415,7 @@ def _import_runtime_factory(spec: str) -> Callable[..., Any]:
 
 
 class LazySearchPapersRuntime:
-    """面向 CLI / RPC 默认研究模式的懒加载检索运行时。
-
-    设计目的：
-    - 确保 `--profile research` / `initialize(profile="research")` 无需调用方手动注入运行时即可开箱
-      注册真正的 `search_papers` 工具与研究提示词指南；
-    - 启动阶段零阻塞（不强制立即连库）；首次执行时先完成双语查询契约校验并解析活跃 `kb_ids`，
-      再按需加载宿主配置的工厂（构造入参 `loader` 或环境变量 `SHED_RESEARCH_RUNTIME_FACTORY`）；
-    - 若尚未配置后端检索仓储（PG/ES/Embedder），返回清晰可操作的配置指引软错误，绝不崩溃或伪造命中。
-    """
+    """按调用解析阅读器范围，首次有效检索时才连接宿主或内置后端。"""
 
     def __init__(
         self,
@@ -1437,6 +1427,8 @@ class LazySearchPapersRuntime:
         citation_registry: CitationRegistry | None = None,
         default_kb_ids_provider: Callable[[], Sequence[str]] | None = None,
         loader: Callable[[], SearchPapersRuntime | Awaitable[SearchPapersRuntime] | None] | None = None,
+        backend: ResearchBackend | None = None,
+        owns_backend: bool = False,
     ) -> None:
         self.workspace = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
         self.settings = settings
@@ -1445,6 +1437,10 @@ class LazySearchPapersRuntime:
         self.citation_registry = citation_registry
         self.default_kb_ids_provider = default_kb_ids_provider
         self._loader = loader
+        self._backend = backend
+        self._owns_backend = owns_backend
+        self._builtin = False
+        self._closed = False
         self._delegate: SearchPapersRuntime | None = None
         self._init_lock: asyncio.Lock | None = None
         self._init_lock_loop: asyncio.AbstractEventLoop | None = None
@@ -1457,65 +1453,75 @@ class LazySearchPapersRuntime:
             self._init_lock_loop = loop
         return self._init_lock
 
-    async def _resolve_delegate(self) -> tuple[SearchPapersRuntime | None, str | None]:
-        if self._delegate is not None:
-            self._sync_delegate(self._delegate)
-            return self._delegate, None
+    async def _external_runtime(self) -> SearchPapersRuntime | None:
+        if self._loader is not None:
+            loaded = self._loader()
+            if inspect.isawaitable(loaded):
+                loaded = await loaded
+            if loaded is not None:
+                return loaded
 
+        spec = os.environ.get("SHED_RESEARCH_RUNTIME_FACTORY", "").strip()
+        if not spec:
+            return None
+        factory = _import_runtime_factory(spec)
+        params = inspect.signature(factory).parameters.values()
+        count = sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
+        args = (self.workspace, self.settings, self.init_params)
+        loaded = factory(*args[:3 if any(p.kind == p.VAR_POSITIONAL for p in params) else count])
+        if inspect.isawaitable(loaded):
+            loaded = await loaded
+        if loaded is None:
+            raise ValueError("empty research factory result")
+        return loaded
+
+    async def _resolve_delegate(self, *, has_local_scope: bool) -> SearchPapersRuntime:
         async with self._get_init_lock():
-            if self._delegate is not None:
-                self._sync_delegate(self._delegate)
-                return self._delegate, None
-
-            if self._loader is not None:
+            if self._closed:
+                raise ResearchError("runtime_closed", "The research runtime has closed.")
+            if self._delegate is None:
                 try:
-                    loaded = self._loader()
-                    if inspect.isawaitable(loaded):
-                        loaded = await loaded
-                    if loaded is not None:
-                        self._delegate = loaded
-                        self._sync_delegate(loaded)
-                        return loaded, None
-                except Exception as exc:
-                    logger.exception("LazySearchPapersRuntime loader failed")
-                    return None, f"Failed to initialize research retrieval runtime: {exc}"
+                    external = await self._external_runtime()
+                    if external is self or (external is not None and not callable(getattr(external, "execute", None))):
+                        raise TypeError("invalid research runtime")
+                    self._delegate = external
+                except Exception:
+                    raise ResearchError(
+                        "configuration_error", "Check the research loader or SHED_RESEARCH_RUNTIME_FACTORY.",
+                    ) from None
+            if self._delegate is None and self._backend is None:
+                raise ResearchError(
+                    "configuration_error", "Set SHED_RESEARCH_RUNTIME_FACTORY or supply a retrieval runtime.",
+                )
+            if (self._delegate is None or self._builtin) and not has_local_scope:
+                raise ResearchError(
+                    "missing_scope", "Choose a library (SHED_RESEARCH_KB_IDS) or provide kb_ids or paper_ids.",
+                )
+            if self._delegate is None:
+                assert self._backend is not None
+                self._delegate = await self._backend.runtime_for(
+                    config=self.config, citation_registry=self.citation_registry,
+                )
+                self._builtin = True
+            if self._closed:
+                raise ResearchError("runtime_closed", "The research runtime has closed.")
+            self._sync_delegate(self._delegate)
+            return self._delegate
 
-            factory_spec = os.environ.get("SHED_RESEARCH_RUNTIME_FACTORY", "").strip()
-            if factory_spec:
-                try:
-                    factory = _import_runtime_factory(factory_spec)
-                    sig = inspect.signature(factory)
-                    positional = [
-                        p
-                        for p in sig.parameters.values()
-                        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-                    ]
-                    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
-                    if has_varargs or len(positional) >= 3:
-                        loaded = factory(self.workspace, self.settings, self.init_params)
-                    elif len(positional) == 2:
-                        loaded = factory(self.workspace, self.settings)
-                    elif len(positional) == 1:
-                        loaded = factory(self.workspace)
-                    else:
-                        loaded = factory()
-                    if inspect.isawaitable(loaded):
-                        loaded = await loaded
-                    if loaded is not None:
-                        self._delegate = loaded
-                        self._sync_delegate(loaded)
-                        return loaded, None
-                except Exception as exc:
-                    logger.exception("Failed to load SHED_RESEARCH_RUNTIME_FACTORY=%s", factory_spec)
-                    return None, f"Failed to load SHED_RESEARCH_RUNTIME_FACTORY '{factory_spec}': {exc}"
-
-            return None, None
+    async def aclose(self) -> None:
+        self._closed = True
+        if self._owns_backend and self._backend is not None:
+            await self._backend.aclose()
 
     def _sync_delegate(self, delegate: SearchPapersRuntime) -> None:
-        if self.citation_registry is not None and delegate.citation_registry is None:
+        if self._builtin:
+            # 阅读器快照只取一次，即使空快照也不能在等待连接后重新读取。
+            delegate.citation_registry = self.citation_registry
+            return
+        if self.citation_registry is not None and getattr(delegate, "citation_registry", None) is None:
             delegate.citation_registry = self.citation_registry
         if self.default_kb_ids_provider is not None and (
-            delegate.default_kb_ids_provider is None
+            getattr(delegate, "default_kb_ids_provider", None) is None
             or getattr(delegate.default_kb_ids_provider, "_shed_agent_managed", False)
         ):
             delegate.default_kb_ids_provider = self.default_kb_ids_provider
@@ -1557,57 +1563,25 @@ class LazySearchPapersRuntime:
         )
         effective_kb_ids = unique_ids(kb_ids) or provided_kb_ids or unique_ids(self.config.default_kb_ids)
 
-        delegate, load_err = await self._resolve_delegate()
-        if load_err is not None:
-            return ToolResult(
-                ok=False,
-                error=load_err,
-                meta={
-                    "tool_call_id": tool_call_id or "",
-                    "query": normalized_query,
-                    "keyword_query_en": effective_en,
-                    "citations": {},
-                    "diagnostics": {
-                        "hit_count": 0,
-                        "configured": False,
-                        "effective_kb_ids": list(effective_kb_ids),
-                    },
-                },
-            )
-        if delegate is not None:
-            return await delegate.execute(
-                query=query,
-                keyword_query_en=keyword_query_en,
-                paper_ids=paper_ids,
-                tags=tags,
-                year_range=year_range,
-                use_web=use_web,
-                kb_ids=effective_kb_ids,
-                signal=signal,
-                on_update=on_update,
-                tool_call_id=tool_call_id,
-            )
+        papers = unique_ids(paper_ids)
+        try:
+            delegate = await self._resolve_delegate(has_local_scope=bool(effective_kb_ids or papers))
+        except Exception as exc:
+            return _retrieval_failure(exc, tool_call_id, effective_kb_ids, configured=False)
 
-        return ToolResult(
-            ok=False,
-            error=(
-                "Paper retrieval backend is not configured yet for `search_papers`. "
-                "Inject `search_papers_runtime` / `research_runtime_factory` into RpcServer/ShedAgent, "
-                "or set `SHED_RESEARCH_RUNTIME_FACTORY=module:factory` to connect PostgreSQL, Elasticsearch, "
-                "and embedding/rerank services."
-            ),
-            meta={
-                "tool_call_id": tool_call_id or "",
-                "query": normalized_query,
-                "keyword_query_en": effective_en,
-                "citations": {},
-                "diagnostics": {
-                    "hit_count": 0,
-                    "configured": False,
-                    "effective_kb_ids": list(effective_kb_ids),
-                },
-            },
-        )
+        if _is_signal_cancelled(signal):
+            return ToolResult(ok=False, error="Tool call interrupted by user")
+        try:
+            with self._backend.use() if self._builtin and self._backend else nullcontext():
+                return await delegate.execute(
+                    query=normalized_query, keyword_query_en=effective_en,
+                    paper_ids=papers, tags=tags, year_range=year_range, use_web=use_web,
+                    kb_ids=effective_kb_ids, signal=signal, on_update=on_update, tool_call_id=tool_call_id,
+                )
+        except Exception as exc:
+            if not self._builtin:
+                raise
+            return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
 
 
 def create_default_research_runtime(
@@ -1619,8 +1593,13 @@ def create_default_research_runtime(
     default_kb_ids_provider: Callable[[], Sequence[str]] | None = None,
     language: str | None = None,
     citations_enabled: bool = True,
+    backend: ResearchBackend | None = None,
 ) -> LazySearchPapersRuntime:
     """为 CLI / RPC 默认研究模式构建开箱可用的懒加载检索运行时。"""
+    if settings is None:
+        from shed_agent.settings import load_settings
+
+        settings = load_settings(cwd=workspace)
     params_map = params or {}
     raw_kbs: list[str] = []
     for key in ("kb_ids", "kbIds", "research_kb_ids", "researchKbIds"):
@@ -1651,6 +1630,8 @@ def create_default_research_runtime(
         workspace=workspace,
         settings=settings,
         init_params=params_map,
+        backend=backend or ResearchBackend(workspace, project_trust=getattr(settings, "project_trust", "ask")),
+        owns_backend=backend is None,
         config=cfg,
         citation_registry=citation_registry,
         default_kb_ids_provider=default_kb_ids_provider,

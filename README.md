@@ -97,6 +97,21 @@ uv run --extra rag shed-rag-worker run --env-file .env --chat-model paper=openai
 
 全队列示例假定知识库的摘要模型 ID 为 `paper`，已配置对应的对话、图注和 OCR 密钥。仅处理纯文本且导入时已关闭增强的文献，可使用 `run --env-file .env --queues default,postprocess`。一次性处理当前到期任务可将 `run` 换成 `drain`。导入端和 Worker 需访问同一份原件和索引。
 
+### 在 research 模式检索已入库的论文
+
+先配置主对话模型，确认 PostgreSQL 中已有知识库和论文，且 Elasticsearch 8 索引已就绪。以下 PowerShell 示例把默认检索范围设为 `kb-research`，使用时请换成实际库 ID。
+
+```powershell
+$env:SHED_RESEARCH_KB_IDS = "kb-research"
+uv run --extra rag shed --profile research
+```
+
+首次有效的 `search_papers` 调用才打开连接。内置工厂只读已有索引，不会初始化数据库或导入论文。工具参数 `kb_ids` 优先于阅读器范围，随后才使用默认库。默认库依次取自 RPC 初始化参数、`settings.json` 的 `researchKbIds` 和进程环境变量 `SHED_RESEARCH_KB_IDS`（多个 ID 用逗号分隔）。没有默认库时可单独传 `paper_ids`。
+
+连接与检索模型配置优先使用进程环境。仅受信任的工作区会额外读取根目录下的 `.env`。默认 `projectTrust=ask` 时需有明确的目录信任记录。默认库和自定义工厂变量 `SHED_RESEARCH_RUNTIME_FACTORY` 请通过进程环境传入。外部工厂仍优先于内置工厂。
+
+Python 宿主可用 `async with ShedAgent.create_research_agent(...)` 或在退出时调用 `await agent.aclose()`。已有容器的宿主可直接调用 [`build_search_papers_runtime`](src/shed_agent/research_runtime.py)，自行管理容器的生命周期。更多细节见[研究模式运行时设计文档](docs/research_runtime_design.md)。
+
 ### 检索范围
 
 `SearchParams` 和 `RetrieveParams` 继承 [`RetrievalScope`](src/shed_agent/RAG/retrieval/retriever.py)，直接接收 `knowledge_base_ids` 和 `knowledge_ids`。两个条件同时指定时，只检索指定库中的目标文献。示例中的 ID 请替换为实际记录的 ID。
@@ -207,6 +222,7 @@ uv run ruff check .
 | [`docs/rag_worker_architecture.md`](docs/rag_worker_architecture.md) | 独立文献入库后台 Worker 架构、五队列隔离协程池与 `LISTEN/NOTIFY` 调度 |
 | [`docs/research_worker.md`](docs/research_worker.md) | `shed-rag-worker` CLI 配置、队列运维、状态巡检与双存储联调手册 |
 | [`docs/search_papers_design_note.md`](docs/search_papers_design_note.md) | `search_papers` 检索工具、双语混合检索、意图路由与引文/阅读器接合点设计 |
+| [`docs/research_runtime_design.md`](docs/research_runtime_design.md) | 研究模式内置检索运行时工厂、工作区信任边界与跨会话生命周期设计 |
 
 ## 目录导览
 
@@ -215,6 +231,7 @@ uv run ruff check .
 | [`src/shed_llm/`](src/shed_llm) | 多供应商 LLM 流式客户端、多模态输入与鉴权管理 |
 | [`src/shed_core/`](src/shed_core) | 异步 Agent 循环、上下文预算管理、会话树、Hooks 与记忆仓储 |
 | [`src/shed_agent/agent.py`](src/shed_agent/agent.py) | Agent 门面装配、权限门禁与 `.mcp.json` 自动加载 |
+| [`src/shed_agent/research_runtime.py`](src/shed_agent/research_runtime.py) | 研究模式内置只读检索运行时工厂与工作区后端生命周期托管 |
 | [`src/shed_agent/RAG/container.py`](src/shed_agent/RAG/container.py) | PostgreSQL / Elasticsearch 资源容器与检索服务装配入口 |
 | [`src/shed_agent/rag_worker.py`](src/shed_agent/rag_worker.py) | 文献、图片、摘要和问题生成的独立后台进程，[命令和配置](docs/research_worker.md) |
 | [`src/shed_agent/RAG/retrieval/hybrid_search_service.py`](src/shed_agent/RAG/retrieval/hybrid_search_service.py) | 混合检索、加权 RRF 融合、图文重排与上下文回填主入口 |

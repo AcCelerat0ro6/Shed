@@ -55,6 +55,7 @@ class ShedAgent:
         auto_load_mcp: bool = True,
         agent_profile: Literal["coding", "research"] = "coding",
         search_papers_runtime: SearchPapersRuntime | LazySearchPapersRuntime | None = None,
+        owns_search_runtime: bool = False,
         citation_registry: CitationRegistry | None = None,
         paper_scope_hook: PaperScopeHook | None = None,
         reader_context: ReaderContext | Callable[[], ReaderContext | None] | None = None,
@@ -127,6 +128,7 @@ class ShedAgent:
         all_tools: list[Tool] = list(extra_tools)
         active_runtime: SearchPapersRuntime | LazySearchPapersRuntime | None = search_papers_runtime
         if active_runtime is None and is_research and not any(t.name == "search_papers" for t in all_tools):
+            owns_search_runtime = True
             active_runtime = create_default_research_runtime(
                 self.workspace,
                 language=research_language,
@@ -135,6 +137,10 @@ class ShedAgent:
                 default_kb_ids_provider=_active_reader_kb_ids if self.paper_scope_hook is not None else None,
             )
         self.search_papers_runtime: SearchPapersRuntime | LazySearchPapersRuntime | None = active_runtime
+        self._owned_search_runtime = active_runtime if owns_search_runtime and isinstance(
+            active_runtime, LazySearchPapersRuntime
+        ) else None
+        self._close_task: asyncio.Task[None] | None = None
 
         if active_runtime is not None and not any(t.name == "search_papers" for t in all_tools):
             if self.citation_registry is not None and active_runtime.citation_registry is None:
@@ -416,8 +422,20 @@ class ShedAgent:
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> None:
-        """异步上下文管理器出口：关闭并回收 MCP 资源。"""
-        await self.close_mcp()
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """只释放门面创建或宿主移交的资源，调用方借出的运行时保持可用。"""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_resources())
+        await asyncio.shield(self._close_task)
+
+    async def _close_resources(self) -> None:
+        try:
+            await self.close_mcp()
+        finally:
+            if self._owned_search_runtime is not None:
+                await self._owned_search_runtime.aclose()
 
     async def compact(self, instructions: str | None = None) -> None:
         """手动压缩并持久化快照；结果通过 context_manager 和订阅事件读取。"""

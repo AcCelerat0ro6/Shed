@@ -1072,6 +1072,9 @@ def test_shed_agent_and_rpc_research_profile_end_to_end_streaming_citations(tmp_
 
 def test_cli_research_profile_mounts_search_papers_without_manual_runtime(tmp_path: Path, monkeypatch):
     """复现并验证缺陷 1（第二批）：按 CLI 真实入口初始化 RpcServer(default_profile='research') 开箱即挂载 search_papers。"""
+    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("SHED_RESEARCH_RUNTIME_FACTORY", raising=False)
+    monkeypatch.delenv("SHED_RESEARCH_KB_IDS", raising=False)
 
     async def _run() -> None:
         class _DummyLLM:
@@ -1102,7 +1105,7 @@ def test_cli_research_profile_mounts_search_papers_without_manual_runtime(tmp_pa
         assert server.agent is not None
         assert "parallel focused `search_papers` calls" in (server.agent.system_prompt or "")
 
-        # 未配置后端检索存储时调用 search_papers：契约校验照常工作，且对未配置状态返回可操作软错误而非崩溃
+        # 校验无检索范围时的错误提示，无需连接数据库。
         tool = server.agent.registry._tools["search_papers"]
         bad_contract = await tool.execute({"query": "中文查询缺少英文关键词"})
         assert not bad_contract.ok
@@ -1111,7 +1114,8 @@ def test_cli_research_profile_mounts_search_papers_without_manual_runtime(tmp_pa
         unconfigured = await tool.execute({"query": "Self-RAG accuracy", "keyword_query_en": "Self-RAG accuracy"})
         assert not unconfigured.ok
         assert unconfigured.meta["diagnostics"]["configured"] is False
-        assert "SHED_RESEARCH_RUNTIME_FACTORY" in (unconfigured.error or "")
+        assert unconfigured.meta["diagnostics"]["error_code"] == "missing_scope"
+        assert "SHED_RESEARCH_KB_IDS" in (unconfigured.error or "")
 
         # 通过环境变量 SHED_RESEARCH_RUNTIME_FACTORY 动态挂载后端检索运行时即可直接返回真实证据
         import sys
@@ -1146,6 +1150,7 @@ def test_cli_research_profile_mounts_search_papers_without_manual_runtime(tmp_pa
         assert new_res["result"]["profile"] == "research"
         assert "search_papers" in new_res["result"]["tools"]
         assert "bash" not in new_res["result"]["tools"]
+        await server.aclose()
 
     asyncio.run(_run())
 

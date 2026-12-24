@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from shed_core.session import Session, SessionInfoEntry
-from shed_agent import AgentPaths, ShedAgent, PermissionGate
+from shed_agent import AgentPaths, PermissionGate
 from shed_agent.model_catalog import resolve_model_context_window
 from shed_agent.resource_scanner import get_all_skill_dirs
 from shed_agent.rpc.decorators import require_agent
@@ -97,25 +97,15 @@ class SessionRpcMixin:
         gate = self.agent.permission_gate if self.agent else (PermissionGate(mode=mode) if mode else None)
         llm = self.agent.llm if self.agent else self.llm
         skill_dirs = get_all_skill_dirs(workspace_path, paths)
-        if hasattr(self, "_build_agent"):
-            self.agent, effective_profile = self._build_agent(
-                workspace_path=workspace_path,
-                llm=llm,
-                session=new_session,
-                permission_gate=gate,
-                skill_dirs=skill_dirs,
-                settings=self.settings,
-                params=params,
-            )
-        else:
-            effective_profile = "coding"
-            self.agent = ShedAgent(
-                workspace=workspace_path,
-                llm=llm,
-                session=new_session,
-                permission_gate=gate,
-                skill_dirs=skill_dirs,
-            )
+        self.agent, effective_profile = self._build_agent(
+            workspace_path=workspace_path,
+            llm=llm,
+            session=new_session,
+            permission_gate=gate,
+            skill_dirs=skill_dirs,
+            settings=self.settings,
+            params=params,
+        )
         if self.debug_mode:
             self._bind_tracer_to_session(workspace_path, new_session.id)
 
@@ -256,26 +246,15 @@ class SessionRpcMixin:
         gate = self.agent.permission_gate or (PermissionGate(mode=mode) if mode else None)
         skill_dirs = get_all_skill_dirs(workspace_path, paths)
 
-        if hasattr(self, "_build_agent"):
-            self.agent, effective_profile = self._build_agent(
-                workspace_path=workspace_path,
-                llm=self.agent.llm,
-                session=new_session,
-                permission_gate=gate,
-                skill_dirs=skill_dirs,
-                settings=self.settings,
-                params=params,
-            )
-        else:
-            effective_profile = "coding"
-            self.agent = ShedAgent(
-                workspace=workspace_path,
-                llm=self.agent.llm,
-                session=new_session,
-                permission_gate=gate,
-                skill_dirs=skill_dirs,
-            )
-
+        self.agent, effective_profile = self._build_agent(
+            workspace_path=workspace_path,
+            llm=self.agent.llm,
+            session=new_session,
+            permission_gate=gate,
+            skill_dirs=skill_dirs,
+            settings=self.settings,
+            params=params,
+        )
         if self.debug_mode:
             self._bind_tracer_to_session(workspace_path, session_id)
 
@@ -408,11 +387,14 @@ class SessionRpcMixin:
 
         mode = getattr(self.settings, "default_permission_mode", None)
         gate = self.agent.permission_gate or (PermissionGate(mode=mode) if mode else None)
-        self.agent = ShedAgent(
-            workspace=workspace_path,
+        self.agent, effective_profile = self._build_agent(
+            workspace_path=workspace_path,
             llm=self.agent.llm,
             session=new_session,
             permission_gate=gate,
+            skill_dirs=get_all_skill_dirs(workspace_path, paths),
+            settings=self.settings,
+            params=params,
         )
         if self.debug_mode:
             self._bind_tracer_to_session(workspace_path, new_session.id)
@@ -427,6 +409,7 @@ class SessionRpcMixin:
             req_id,
             result={
                 "status": "ok",
+                "profile": effective_profile,
                 "new_session_id": new_session.id,
                 "session_id": new_session.id,
                 "session_name": new_session.metadata.get("name") or new_session.id,
@@ -453,11 +436,14 @@ class SessionRpcMixin:
 
         mode = getattr(self.settings, "default_permission_mode", None)
         gate = self.agent.permission_gate or (PermissionGate(mode=mode) if mode else None)
-        self.agent = ShedAgent(
-            workspace=workspace_path,
+        self.agent, effective_profile = self._build_agent(
+            workspace_path=workspace_path,
             llm=self.agent.llm,
             session=new_session,
             permission_gate=gate,
+            skill_dirs=get_all_skill_dirs(workspace_path, paths),
+            settings=self.settings,
+            params=params,
         )
         if self.debug_mode:
             self._bind_tracer_to_session(workspace_path, new_session.id)
@@ -472,6 +458,7 @@ class SessionRpcMixin:
             req_id,
             result={
                 "status": "ok",
+                "profile": effective_profile,
                 "new_session_id": new_session.id,
                 "session_id": new_session.id,
                 "session_name": clone_title,

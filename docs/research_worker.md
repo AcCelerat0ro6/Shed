@@ -26,7 +26,7 @@ $env:SHED_RAG_ENV_FILE = (Resolve-Path -LiteralPath .env).Path
 uv run --extra rag shed-rag-worker status
 ```
 
-已打开的其他终端和 IDE 需要重启才能继承用户环境。配置文件内容变更后需重新创建服务或重启 Worker。显式 `--env-file` 或 Python 的 `env_file` 优先于 `SHED_RAG_ENV_FILE`，只加载选中的一份文件，进程中已有的同名配置优先。指定文件不可读时启动报错。两者都未设置时，Worker CLI 仅读取进程环境，直接调用 `KnowledgeService()` 或 `RagSettings.from_env()` 仍会查找项目 `.env`。只读检索宿主保留工作区信任隔离规则（默认仅在受信工作区根目录额外读取 `.env`）。
+已打开的其他终端和 IDE 需要重启才能继承用户环境。配置文件内容变更后需重新创建服务或重启 Worker。显式 `--env-file` 或 Python 的 `env_file` 优先于 `SHED_RAG_ENV_FILE`，只加载选中的一份文件，进程中已有的同名配置优先。指定文件不可读时启动报错。两者都未设置时，Worker CLI 仅读取进程环境，直接调用 `KnowledgeService()` 或 `RagSettings.from_env()` 仍会查找项目 `.env`。只读检索宿主保留[工作区信任规则](research_runtime_design.md#51-只读配置与信任隔离)。
 
 `run` 和 `drain` 会将选定配置文件中的以下设置临时补入进程环境，供直接调用 `os.getenv()` 的下游模块读取。已有环境变量保持不变，退出时清理本次补入的值。嵌入 API `build_rag_worker()` 不修改宿主环境。
 
@@ -159,20 +159,20 @@ FROM rag_tasks WHERE failure IS NOT NULL ORDER BY id DESC LIMIT 20;
 
 ## 测试和嵌入
 
-[Worker 测试](../tests/rag/test_rag_worker.py) 使用独立 PostgreSQL schema。指定 `RAG_TEST_POSTGRES_DSN` 后会运行事务回滚、连接重建、取消归还、无触发器轮询和五队列交接。图文模型和索引 HTTP 使用测试替身。PDF 样例存在时会实际运行 PyMuPDF。测试会创建并清理临时 schema，请使用专用测试环境。
+[Worker 测试](../tests/rag/test_rag_worker.py) 使用独立 PostgreSQL schema。指定 `RAG_TEST_POSTGRES_DSN` 后会运行事务回滚、连接重建、取消归还、无触发器轮询和五队列交接。图文模型和索引 HTTP 使用测试替身。PDF 样例存在时会实际运行 PyMuPDF。另提供独立的 Elasticsearch 8 测试服务并设置 `RAG_TEST_ELASTICSEARCH_ADDR`，可运行[真实关键词索引与引文回归](../tests/rag/test_research_runtime.py)。测试会创建并清理临时 schema 和索引，请使用专用测试环境。
 
 ```powershell
-uv run --extra rag pytest tests/rag/test_rag_worker.py tests/rag/test_rag_worker_failures.py
+uv run --extra rag pytest tests/rag/test_rag_worker.py tests/rag/test_rag_worker_failures.py tests/rag/test_research_runtime.py
 ```
 
 ### PostgreSQL 与 Elasticsearch 8 联调
 
 先将 `RAG_TEST_POSTGRES_DSN` 设为测试数据库连接串，再将 `RAG_TEST_ELASTICSEARCH_ADDR` 设为测试集群地址，例如本机的 `http://127.0.0.1:9200`。启用基本认证时，通过进程环境传入 `RAG_TEST_ELASTICSEARCH_USERNAME` 和 `RAG_TEST_ELASTICSEARCH_PASSWORD`。地址中不要包含用户名和密码。用例不会自动取用业务库的凭据或索引名。
 
-以下命令运行真实双存储测试，覆盖文档写入、关键词和向量召回、取消清理以及图片重投。模型响应由测试替身提供。每项测试使用随机 `rag_test_<UUID>` 索引，写入与检索使用同一组测试凭据。
+以下命令运行五项真实双存储测试，覆盖文档写入、关键词和向量召回、取消清理、图片重投以及论文第 8 页表 2 的引文定位。模型响应由测试替身提供。每项测试使用随机 `rag_test_<UUID>` 索引，写入与检索使用同一组测试凭据。
 
 ```powershell
-uv run --extra rag pytest -v -k "test_live_" src/shed_agent/RAG/tests/test_process_document.py src/shed_agent/RAG/tests/test_process_chunks.py src/shed_agent/RAG/tests/test_image_multimodal.py src/shed_agent/RAG/tests/test_image_task_handler.py
+uv run --extra rag pytest -v -k "test_live_" tests/rag/test_research_runtime.py src/shed_agent/RAG/tests/test_process_document.py src/shed_agent/RAG/tests/test_process_chunks.py src/shed_agent/RAG/tests/test_image_multimodal.py src/shed_agent/RAG/tests/test_image_task_handler.py
 ```
 
 ### 嵌入其他宿主
