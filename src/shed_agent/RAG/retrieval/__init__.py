@@ -231,6 +231,7 @@ from .knowledgebase_search_rerank import (
 
 # 6. 混合检索统一门面服务
 from .hybrid_search_service import HybridSearchService
+from .bailian import BailianAPIError, BailianEmbedder, BailianModels, BailianReranker, open_bailian_models
 
 __all__ = [
     # 核心契约与配置
@@ -284,6 +285,11 @@ __all__ = [
     "summarize_search_results",
     "truncate_runes",
     # 向量化与图片预处理
+    "BailianAPIError",
+    "BailianEmbedder",
+    "BailianModels",
+    "BailianReranker",
+    "open_bailian_models",
     "Embedder",
     "EmbedderPooler",
     "ImageEmbedder",

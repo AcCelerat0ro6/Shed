@@ -56,6 +56,7 @@ from shed_agent.RAG.chat_pipeline import (
 from shed_agent.RAG.chat_pipeline.rerank import ChunkImageReader, RerankKnowledgeBaseService
 from shed_agent.RAG.chat_pipeline.search import TargetSearchService, embedding_anchor
 from shed_agent.RAG.chat_pipeline.web_search import WebSearchService
+from shed_agent.RAG.retrieval.hybrid_search_service import HybridSearchService
 from shed_agent.RAG.retrieval.image_evidence import (
     MAX_CONTEXT_IMAGES,
     VISION_IMAGE_LIMITS,
@@ -68,7 +69,7 @@ from shed_agent.RAG.retrieval.imageprep import prepare_image
 from shed_agent.RAG.retrieval.image_rerank import ImageLoader
 from shed_agent.RAG.retrieval.knowledge_image_reader import KnowledgeImageReader
 from shed_agent.RAG.retrieval.knowledgebase_search import KnowledgeBaseRepository
-from shed_agent.RAG.retrieval.knowledgebase_search_rerank import RerankModelService
+from shed_agent.RAG.retrieval.knowledgebase_search_rerank import RerankModelService, resolve_rerank_model
 from shed_agent.RAG.chat_pipeline.qa_config import ConversationConfig
 from shed_agent.RAG.chat_pipeline.qa_resolution import QAKnowledgeRepository, build_search_targets, unique_ids
 from shed_agent.RAG.retrieval.query_contract import (
@@ -377,6 +378,20 @@ class SearchPapersRuntime:
         conversation_config: ConversationConfig | None = None,
     ) -> None:
         self.config = config or SearchPapersConfig()
+        # 本工具的召回阶段会清空 rerank，由 CHUNK_RERANK 统一执行一次。
+        if isinstance(search_service, HybridSearchService):
+            if rerank_models is None:
+                rerank_models = search_service.rerank_models
+            # 分别继承服务、模型和阈值。请求级 0.0 表示用户明确要求保留零分候选。
+            self.config = replace(
+                self.config,
+                rerank_model_id=self.config.rerank_model_id or search_service.rerank_model_id,
+                rerank_threshold=(
+                    search_service.rerank_threshold
+                    if self.config.rerank_threshold is None
+                    else self.config.rerank_threshold
+                ),
+            )
         self.search_service = search_service
         self.chunk_repo = chunk_repo
         self.knowledge_repo = knowledge_repo
@@ -723,14 +738,17 @@ class SearchPapersRuntime:
             )
             return None
 
-    def _build_rerank_options(self) -> RerankOptions | None:
+    async def _build_rerank_options(self) -> RerankOptions | None:
         if not self.config.enable_rerank:
             return RerankOptions(enabled=False)
-        if not self.config.rerank_model_id:
+        model_id = self.config.rerank_model_id
+        if not model_id and self.rerank_models is not None:
+            model_id, _ = await resolve_rerank_model(self.rerank_models, "", "")
+        if not model_id:
             return None
         return PipelineRerankOptions(
             enabled=True,
-            model_id=self.config.rerank_model_id,
+            model_id=model_id,
             threshold=self.config.rerank_threshold,
             top_k=self.config.rerank_top_k,
         )
@@ -1135,7 +1153,7 @@ class SearchPapersRuntime:
             knowledge_ids=scope.paper_ids or None,
             scope_tag_ids=effective_tags or None,
             skip_context_enrichment=True,
-            rerank=self._build_rerank_options(),
+            rerank=await self._build_rerank_options(),
         )
 
         request = PipelineRequest(
@@ -1218,10 +1236,7 @@ class SearchPapersRuntime:
                     break
 
         # 6. 提取最终结果并校验年份过滤收口（若自定义管线跳过了 search_result 或引入了新结果，仍严格兜底）
-        raw_results = list(
-            chat.state.merge_result or chat.state.rerank_result or chat.state.search_result or ()
-        )
-        final_results = [row for row in raw_results if row is not None]
+        final_results = [row for row in chat.state.effective_results if row is not None]
         filter_status: FilterStatus = scope.filter_status
 
         if year_range is not None and not scope.year_filtered_upfront:
@@ -1253,6 +1268,9 @@ class SearchPapersRuntime:
 
         # 8. 组装低 Token 文本证据 + 侧信道 CitationRegistry 元数据 + 按 chunk_id 精准绑定的图表元数据（接合点 ②）
         diag = chat.state.rerank_diagnostics
+        rerank_outcome = diag.outcome.value if diag is not None else None
+        if not self.config.enable_rerank:
+            rerank_outcome = RerankOutcome.DISABLED.value
         truncated_before = chat.state.truncation.candidates if chat.state.truncation is not None else None
         text_output, citations_meta, image_bindings = self._format_evidence_bundle(
             final_results,
@@ -1296,7 +1314,8 @@ class SearchPapersRuntime:
                 "hit_count": len(final_results),
                 "filter_status": filter_status,
                 "out_of_scope_paper_ids": list(scope.out_of_scope_paper_ids),
-                "rerank_outcome": diag.outcome.value if diag is not None else None,
+                "rerank_outcome": rerank_outcome,
+                "rerank_threshold": diag.threshold if diag is not None else None,
                 "rerank_top_score": diag.top_score if diag is not None else None,
                 "rerank_candidate_count": diag.candidate_count if diag is not None else None,
                 "truncation_stage": chat.state.truncation.stage.value if chat.state.truncation else None,

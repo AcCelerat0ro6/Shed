@@ -1,10 +1,33 @@
 """学术文献深度调研助手多模态 RAG 顶层聚合包。
 
 本包为 Shed 文献深度调研助手提供端到端的多模态文献入库、自适应分块、图表 SmartOCR 理解、
-文献摘要/派生问题后处理、多库混合检索重排与编排流水线能力。
+文献摘要/派生问题后处理、多库混合检索重排与编排流水线能力，整体按九大高内聚层次划分：
+1. **自适应分块引擎**（``chunker``）：
+   文档结构画像、三层切分策略（Markdown 标题面包屑 / 启发式边界 / 保护区间递归切分）、
+   跨块长表格表头续接与父子双层检索索引构建；
+2. **文献转换基础层**（``ingest``）：
+   原件读入、MinerU 云端 + PyMuPDF 本地双引擎 PDF 解析、内联图片事务性落盘、
+   高精度 ``SourceLocator`` 源码定位索引与知识库入库配置模型；
+3. **多模态混合检索与重排**（``retrieval``）：
+   多库并发扇出、百炼 Qwen3-VL 图文编码与重排、向量 + BM25 + 图像多通道召回、
+   归一化加权 RRF 融合、三级阈值降级、MMR 多样性筛选及 PG 正文/定位回查；
+4. **核心领域契约类型**（``type`` 及向后兼容的 ``types``）：
+   统一定义 ``ChatManage``、``EventType``、``PipelineRequest``、``RerankOptions``、``QARequest``；
+5. **顶层运行装配、配置与提示词**（``container`` / ``settings`` / ``prompts`` / ``common``）：
+   统一托管 PostgreSQL + Elasticsearch 8 + 百炼 + SmartOCR 生命周期、脱敏环境配置与模板渲染；
+6. **流水线编排与问答**（``chat_pipeline``）：
+   基于事件驱动的可插拔检索与单轮 QA 流水线、邻块/父块去重叠合并与引文溯源；
+7. **文献入库编排与多通道写入索引**（``indexing``）：
+   事务性导入去重、表格归一化、SSRF 安全下载、PG 分块/代次状态机、ES 8 写入扩展与异步任务队列；
+8. **图表多模态理解与自适应 SmartOCR**（``multimodal``）：
+   视觉属性观察、规则驱动 OCR、百炼图注 + 硅基流动 PaddleOCR-VL 适配、输出清洗与图文双通道索引；
+9. **文献后处理与后台调度**（``post_process`` / ``worker``）：
+   文献摘要与画像、按批派生问题、知识库描述刷新及按队列隔离的 ``LISTEN/NOTIFY`` 协程池。
 """
 
+# ---------------------------------------------------------------------------
 # 1. 文献自适应分块引擎（chunker）
+# ---------------------------------------------------------------------------
 from .chunker import (
     ChildChunk,
     Chunk,
@@ -31,7 +54,9 @@ from .chunker import (
     use_splitter_backend,
 )
 
+# ---------------------------------------------------------------------------
 # 2. 文献转换基础层与入库配置（ingest）
+# ---------------------------------------------------------------------------
 from .ingest import (
     AmbiguousInlineImageError,
     DocReader,
@@ -77,7 +102,9 @@ from .ingest.knowledge_process_config import (
     resolve_process_config,
 )
 
+# ---------------------------------------------------------------------------
 # 3. 多模态混合检索、重排与存储引擎（retrieval）
+# ---------------------------------------------------------------------------
 from .retrieval.embedder import Embedder, EmbedderPooler, ImageEmbedder
 from .retrieval.engine_factory import ElasticsearchStore, open_elasticsearch
 from .retrieval.hybrid_search import HybridSearchRecall
@@ -219,7 +246,9 @@ from .retrieval.search_result_repository import (
 )
 from .retrieval.store_engine_registry import StoreEngineRegistry
 
+# ---------------------------------------------------------------------------
 # 4. 领域契约类型（type）
+# ---------------------------------------------------------------------------
 from .type.chatmanage import (
     PIPELINES,
     ChatManage,
@@ -267,10 +296,15 @@ from .type.rerank import (
     is_rerank_enabled,
 )
 
-# 5. 环境配置与提示词模板
+# ---------------------------------------------------------------------------
+# 5. 环境配置、提示词模板与百炼图文模型适配器（位于 retrieval 之后避免导入环）
+# ---------------------------------------------------------------------------
 from .prompts import RagPrompts
+from .retrieval.bailian import BailianAPIError, BailianEmbedder, BailianModels, BailianReranker, open_bailian_models
 from .settings import (
+    BailianSettings,
     ElasticsearchSettings,
+    ImageModelSettings,
     MinerUSettings,
     PDFParserBackend,
     PDFParserSettings,
@@ -278,7 +312,9 @@ from .settings import (
     RagSettings,
 )
 
+# ---------------------------------------------------------------------------
 # 6. 流水线编排与问答旁路服务（chat_pipeline）
+# ---------------------------------------------------------------------------
 from .chat_pipeline import (
     ERR_GET_CHAT_MODEL,
     ERR_GET_HISTORY,
@@ -326,7 +362,9 @@ from .chat_pipeline.qa_resolution import (
 )
 from .chat_pipeline.session_knowledge_qa import KnowledgeQAService, TurnGuard, build_qa_pipeline
 
+# ---------------------------------------------------------------------------
 # 7. 文献入库编排、分块持久化与多通道写入索引（indexing）
+# ---------------------------------------------------------------------------
 from .indexing.chunk_index import (
     CompositeIndexEngine,
     IndexEngineResolver,
@@ -385,13 +423,16 @@ from .indexing.document_tasks import (
 from .indexing.elasticsearch_repository import ElasticsearchRetrieveRepository
 from .indexing.knowledge_process import KnowledgeService, finalize_indexed_knowledge_state
 
+# ---------------------------------------------------------------------------
 # 8. 图表多模态理解与自适应 SmartOCR（multimodal）
+# ---------------------------------------------------------------------------
 from .multimodal.image_attrs import (
     build_image_attrs_prompt,
     build_vlm_ocr_prompt,
     decide_ocr,
     parse_image_attrs_response,
 )
+from .multimodal.image_models import BailianCaptioner, ImageModelAPIError, SiliconFlowOCRer, open_image_pipeline
 from .multimodal.image_multimodal import (
     ImageExtractionError,
     ImageKnowledgeBaseRepository,
@@ -414,7 +455,9 @@ from .multimodal.image_pipeline_smartocr import (
 )
 from .multimodal.ocr_sanitizer import OCRValidationError, sanitize_ocr_text, validate_ocr_text
 
+# ---------------------------------------------------------------------------
 # 9. 文献后处理增强、共享知识库仓储与顶层运行装配容器（post_process / container）
+# ---------------------------------------------------------------------------
 from .post_process.knowledge_post_process import KnowledgePostProcessService, SkipPostProcessRetry
 from .post_process.post_process_models import (
     AutoTagConfig,
@@ -434,7 +477,12 @@ from .post_process.post_process_repository import PostgresKnowledgeBaseRepositor
 from .container import RagContainer, open_rag_container
 
 __all__ = [
+    "BailianCaptioner",
     "Captioner",
+    "ImageModelAPIError",
+    "ImageModelSettings",
+    "SiliconFlowOCRer",
+    "open_image_pipeline",
     "ImageChunkRepository",
     "ImageDelivery",
     "ImageExtractionError",
@@ -751,13 +799,19 @@ __all__ = [
     "QueryIntent",
     "PostgresSettings",
     "PostgresSearchResultRepository",
+    "BailianAPIError",
+    "BailianEmbedder",
+    "BailianModels",
+    "BailianReranker",
+    "BailianSettings",
+    "open_bailian_models",
     "RagContainer",
     "RagPrompts",
     "RagSettings",
-    "ReadRequest",
-    "ReadResult",
     "RankDocument",
     "RankResult",
+    "ReadRequest",
+    "ReadResult",
     "RerankDiagnostics",
     "RerankModel",
     "RerankModelService",
@@ -795,9 +849,9 @@ __all__ = [
     "SourceLocator",
     "SourceLocators",
     "SourceType",
+    "StrategyTier",
     "StoreEngineResolver",
     "StoreEngineRegistry",
-    "StrategyTier",
     "VectorStoreBindingInvalidError",
     "VectorStoreUnavailableError",
     "build_retrieval_pipeline",

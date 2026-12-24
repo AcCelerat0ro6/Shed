@@ -20,7 +20,9 @@ from shed_agent.RAG import (
 )
 from shed_agent.RAG.indexing.chunk_tasks import _release_unowned_slots
 from shed_agent.RAG.ingest import SourceBlock
+from shed_agent.RAG.retrieval.bailian import open_bailian_models
 from shed_agent.RAG.retrieval.knowledgebase_search_fanout import VectorStoreUnavailableError
+from shed_agent.RAG.settings import BailianSettings
 from shed_agent.RAG.tests.live_elasticsearch import live_elasticsearch_settings
 from shed_agent.RAG.tests.test_postgres_search_result_repository import _database
 
@@ -210,6 +212,71 @@ def test_keyword_index_skips_model_and_still_writes_or_rolls_back(shared, fail):
             # 正文已落库，后处理阶段才会将 processing 更新为 completed。
             assert rows and doc.parse_status == "processing" and doc.storage_size == 19
             repo.delete_by_chunk_id_list.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+@pytest.mark.parametrize("case", ["missing_key", "late_window", "title_and_header"])
+def test_bailian_preflight_preserves_old_chunks_and_indexes(monkeypatch, case, atomic):
+    async def run():
+        repo, tracer = chunk_repo(), Mock()
+        if atomic:
+            repo = Mock(replace_chunks_if_current=AsyncMock(return_value=True), delete_chunks=AsyncMock())
+        store = Mock(prepare_vector=AsyncMock(), estimate_storage_size=Mock(return_value=12),
+                     delete_by_knowledge_id_list=AsyncMock(), delete_by_chunk_id_list=AsyncMock(), batch_save=AsyncMock())
+        cfg = BailianSettings(embedding_api_key="" if case == "missing_key" else "test-key")
+        kb = KnowledgeBase(id="kb", embedding_model_id=cfg.embedding_model)
+        doc = paper(title="Title", parse_attempt=2)
+        parts = [ParsedChunk("normal", seq=0)]
+        if case == "late_window":
+            parts = [ParsedChunk("short", seq=i) for i in range(200)] + [ParsedChunk("汉" * 11000, seq=200)]
+        if case == "title_and_header":
+            parts = [ParsedChunk("汉" * 10664, context_header="第一节")]
+        sleep, http = AsyncMock(), Mock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        async with open_bailian_models(cfg, transport=httpx.MockTransport(http)) as models:
+            service = KnowledgeService(chunk_repo=repo, models=models.embedder, tracer=tracer,
+                                       index_engine=KeywordsVectorHybridRetrieveEngineService(store))
+            assert await service.process_chunks(kb, doc, parts, is_last_retry=False) is None
+        assert doc.parse_status == "failed"
+        assert ("EMBEDDING_API_KEY" if case == "missing_key" else "32000") in doc.error_message
+        output, error = tracer.start_span.return_value.finish.call_args.args
+        assert isinstance(error, ValueError) and output["retryable"] is False
+        assert repo.mock_calls == [] and store.mock_calls == []
+        http.assert_not_called()
+        sleep.assert_not_awaited()
+        assert service.task_queue.tasks.empty()
+
+    asyncio.run(run())
+
+
+def test_bailian_keyword_reindex_and_input_sanitization(monkeypatch):
+    async def run():
+        store = Mock(prepare_vector=AsyncMock(), estimate_storage_size=Mock(return_value=12),
+                     delete_by_knowledge_id_list=AsyncMock(), batch_save=AsyncMock())
+        writer = KeywordsVectorHybridRetrieveEngineService(store)
+        http, sleep = Mock(), AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        cfg = BailianSettings(embedding_dimensions=256)
+        kb = KnowledgeBase(id="kb", embedding_model_id=cfg.embedding_model)
+        async with open_bailian_models(cfg, transport=httpx.MockTransport(http)) as models:
+            svc = KnowledgeService(chunk_repo=chunk_repo(), models=models.embedder, index_engine=writer)
+            assert await svc.process_chunks(replace(kb, vector_enabled=False), paper(), [ParsedChunk("汉" * 11000)])
+            store.delete_by_knowledge_id_list.assert_awaited_once()
+            assert store.batch_save.await_args.args[1] == {}
+            with pytest.raises(ValueError, match="EMBEDDING_API_KEY"):
+                await writer.batch_index(models.embedder, [info(1)], [RetrieverType.VECTOR])
+        sleep.assert_not_awaited()
+        http.assert_not_called()
+
+        http.return_value = httpx.Response(200, json={"output": {"embeddings": [{"index": 0, "embedding": [1] * 256}]}})
+        async with open_bailian_models(replace(cfg, embedding_api_key="test-key"), transport=httpx.MockTransport(http)) as models:
+            svc = KnowledgeService(chunk_repo=chunk_repo(), models=models.embedder, index_engine=writer)
+            content = "![图](data:image/png;base64," + "a" * 33000 + ")正文"
+            assert await svc.process_chunks(kb, paper(title="Title"), [ParsedChunk(content)])
+        http.assert_called_once()
+        assert json.loads(http.call_args.args[0].content)["input"]["contents"] == [{"text": "Title\n[image]正文"}]
 
     asyncio.run(run())
 

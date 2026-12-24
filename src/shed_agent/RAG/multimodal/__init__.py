@@ -58,6 +58,11 @@ _EXPORTS: dict[str, str] = {
     "decide_ocr": ".image_attrs",
     "injected_image_attrs": ".image_attrs",
     "parse_image_attrs_response": ".image_attrs",
+    # image_models
+    "BailianCaptioner": ".image_models",
+    "ImageModelAPIError": ".image_models",
+    "SiliconFlowOCRer": ".image_models",
+    "open_image_pipeline": ".image_models",
     # ocr_sanitizer
     "OCRValidationError": ".ocr_sanitizer",
     "has_ocr_repetition": ".ocr_sanitizer",
