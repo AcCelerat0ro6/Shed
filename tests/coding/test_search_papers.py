@@ -1320,7 +1320,7 @@ def test_year_filter_runs_before_top_k_truncation_and_postgres_tag_filter():
 
         # 场景 C：真实 PostgresSearchResultRepository（模拟 asyncpg Pool）无需外部 tag_resolver 即支持全库标签与年份前置筛选
         from unittest.mock import AsyncMock, Mock
-        from shed_agent.RAG.postgres_search_result_repository import PostgresSearchResultRepository
+        from shed_agent.RAG.retrieval.postgres_search_result_repository import PostgresSearchResultRepository
 
         pg_rows = [
             {

@@ -10,10 +10,10 @@ from shed_agent.RAG import (
     RetrievalScope, RetrieveParams, RetrieveResult, RetrieverType, SearchKnowledgeBase, SearchParams,
     SourceType, StoreEngineRegistry, VectorStoreBindingInvalidError, VectorStoreUnavailableError,
 )
-from shed_agent.RAG import knowledgebase_search_fanout as fanout
-from shed_agent.RAG import knowledgebase_search_storegroup as storegroup
-from shed_agent.RAG.embedder import is_embed_query
-from shed_agent.RAG.retrieval_trace import current_retrieve_span
+from shed_agent.RAG.retrieval import knowledgebase_search_fanout as fanout
+from shed_agent.RAG.retrieval import knowledgebase_search_storegroup as storegroup
+from shed_agent.RAG.retrieval.embedder import is_embed_query
+from shed_agent.RAG.retrieval.retrieval_trace import current_retrieve_span
 
 VECTOR, KEYWORDS = RetrieverType.VECTOR, RetrieverType.KEYWORDS
 
@@ -72,7 +72,7 @@ def test_scoped_recall_shares_embedding_and_runs_each_index_concurrently():
         composite = engine(retrieve, VECTOR, KEYWORDS)
         resolve = AsyncMock(return_value=composite)
         kbs = [
-            SearchKnowledgeBase(id="primary", vector_enabled=False),
+            SearchKnowledgeBase(id="primary", vector_enabled=False, embedding_model_id="stale"),
             SearchKnowledgeBase(id="lib", embedding_model_id="a"),
             SearchKnowledgeBase(id="faq", knowledge_base_type="faq", embedding_model_id="b"),
             SearchKnowledgeBase(id="other", embedding_model_id="b", vector_store_id="second",
@@ -81,8 +81,7 @@ def test_scoped_recall_shares_embedding_and_runs_each_index_concurrently():
         trace = Mock()
         trace.start_span.side_effect = lambda name, *_: trace.start_span.return_value if name == "retrieve" else Mock()
         recall, repo, models, model = services(kbs, resolve, tracer=trace)
-        scope = RetrievalScope("lib", "1", "3", doc_types=("migration",))
-        request = SearchParams(query_text=" upgrade ", match_count=2, scope=scope, knowledge_ids=("lib@2",),
+        request = SearchParams(query_text=" upgrade ", match_count=2, knowledge_ids=("lib@2",),
                                knowledge_base_ids=tuple(kb.id for kb in kbs), vector_threshold=.4, keyword_threshold=.3)
         models.get_model_by_id.side_effect = lambda key: EmbeddingModelIdentity("text", "local", 2) if key else None
         out = await recall.hybrid_search("primary", request)
@@ -90,8 +89,9 @@ def test_scoped_recall_shares_embedding_and_runs_each_index_concurrently():
         assert {call.args[0] for call in resolve.await_args_list} == {None, "second"}
         repo.get_knowledge_base_by_id.assert_awaited_once_with("lib")
         model.embed.assert_awaited_once_with(" upgrade ")
-        assert models.get_model_by_id.await_count == 3
-        assert all(p.scope is scope and p.knowledge_ids == ("lib@2",) and p.top_k == 200 for p in pending)
+        assert [call.args[0] for call in models.get_model_by_id.await_args_list] == ["a", "b"]
+        assert all(isinstance(p, RetrievalScope) and p.knowledge_ids == request.knowledge_ids and p.top_k == 200
+                   for p in pending)
         vectors = [p for p in pending if p.retriever_type == VECTOR]
         assert all(p.embedding is vectors[0].embedding and p.threshold == .4 for p in vectors)
         assert {(p.knowledge_base_ids, p.knowledge_type, p.exclude_generated_question_kb_ids) for p in vectors} == {

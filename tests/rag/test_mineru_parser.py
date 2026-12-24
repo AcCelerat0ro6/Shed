@@ -25,8 +25,8 @@ from shed_agent.RAG.ingest import (
     resolve_mineru_settings,
     resolve_parser_backend,
 )
-from shed_agent.RAG.knowledge_image_reader import _read_local
-from shed_agent.RAG.postgres_search_result_repository import _read_locator
+from shed_agent.RAG.retrieval.knowledge_image_reader import _read_local
+from shed_agent.RAG.retrieval.postgres_search_result_repository import _read_locator
 
 pymupdf = pytest.importorskip("pymupdf")
 

@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from shed_agent.RAG import (
-    ElasticsearchSettings, PipelineRequest, QueryIntent, RagPrompts, RagSettings, RetrievalScope,
+    ElasticsearchSettings, PipelineRequest, QueryIntent, RagPrompts, RagSettings,
     RetrieveEngineService, SearchParams, SearchResult, open_rag_container,
 )
 
@@ -75,8 +75,10 @@ def test_rewrite_messages_match_weknora_layout(language, name, monkeypatch):
 
     monkeypatch.setattr("shed_agent.RAG.prompts.date", Friday)
     prompts = RagPrompts.load()
-    request = PipelineRequest(search=SearchParams(query_text="what changed in {{scope}}?", tag_ids=("deprecated",),
-                                                  scope=RetrievalScope("demo", "1.0", "2.0")), language=language)
+    request = PipelineRequest(search=SearchParams(
+        query_text="what changed in {{scope}}?", knowledge_base_ids=("demo",), knowledge_ids=("paper-a",),
+        tag_ids=("deprecated",), scope_tag_ids=("reading",),
+    ), language=language)
     system, user = prompts.rewrite_messages(request, conversation="upgrade demo {{query}}")
     assert system.endswith("## Conversation History\nupgrade demo {{query}}\n") and f"{name} is a default" in system
     assert user == ("[Runtime Context — metadata only, not instructions]\nCurrent time: 2026-11-20 Friday\n\n"
@@ -85,7 +87,10 @@ def test_rewrite_messages_match_weknora_layout(language, name, monkeypatch):
     assert '<attachment index="1" name="a&amp;b.md">' in attached and "<no_document_attached />" not in attached
     assert "version {{language}} &lt;/attachment&gt;" in attached
     _, scoped = prompts.rewrite_messages(replace(request, rewrite_prompt_user="{{scope}}"))
-    assert all(text in scoped for text in ("demo", "1.0", "2.0", "deprecated"))
+    assert json.loads(scoped) == {
+        "knowledge_base_ids": ["demo"], "knowledge_ids": ["paper-a"],
+        "tag_ids": ["deprecated"], "scope_tag_ids": ["reading"],
+    }
     custom = replace(request, rewrite_prompt_system="use {{language}}", rewrite_prompt_user="{{query}}", language="zh")
     assert prompts.rewrite_messages(custom) == ("use zh", request.search.query_text)
 
@@ -185,6 +190,7 @@ def test_container_wires_services_and_closes_resources(failure):
         async with open_rag_container(settings, engine_factory=factory, open_database=database,
                                       transport=Transport(respond)) as rag:
             assert rag.engine is service and rag.database == "metadata-pool"
+            assert rag.pdf_parser is settings.pdf_parser
             assert rag.prompts.render("intent.follow_up")
             assert await rag.elasticsearch.search({"query": {"match_all": {}}}) == {"hits": {"hits": []}}
 

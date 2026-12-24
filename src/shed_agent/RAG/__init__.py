@@ -1,41 +1,107 @@
-"""学术文献多模态检索与 RAG 契约。"""
+"""学术文献深度调研助手多模态 RAG 顶层聚合包。
 
-from .embedder import Embedder, EmbedderPooler, ImageEmbedder
-from .image_evidence import (
-    MAX_CONTEXT_IMAGES, VISION_IMAGE_LIMITS, ImageInfo, capture_image_evidence, clear_image_info_text_matching_body,
-    context_images, enrich_content_with_image_info_for_chat, enrich_image_info, inherit_image_evidence,
-    is_image_evidence, is_kept_outside_top_k, top_k_keeping_kept,
+本包为 Shed 文献深度调研助手提供高内聚的多模态混合检索、重排与流水线编排能力：
+1. **多模态混合检索与重排**（``retrieval``）：多库并发扇出、向量 + BM25 + 图像多通道召回、
+   归一化加权 RRF 融合、三级阈值降级、MMR 去重与 PostgreSQL 正文/定位回查；
+2. **核心领域契约类型**（``type`` 及向后兼容的 ``types``）：统一定义 ``ChatManage``、
+   ``EventType``、``PipelineRequest``、``RerankOptions`` 与 ``QARequest``；
+3. **顶层运行装配、配置与提示词**（``container`` / ``settings`` / ``prompts`` / ``common``）；
+4. **流水线编排与问答旁路**（``chat_pipeline``）：事件驱动的可插拔检索与单轮 QA 流水线。
+"""
+
+from .retrieval.elasticsearch_repository import ElasticsearchRetrieveRepository
+from .retrieval.embedder import Embedder, EmbedderPooler, ImageEmbedder
+from .retrieval.engine_factory import ElasticsearchStore, open_elasticsearch
+from .retrieval.hybrid_search import HybridSearchRecall
+from .retrieval.hybrid_search_service import HybridSearchService
+from .retrieval.image_evidence import (
+    MAX_CONTEXT_IMAGES,
+    VISION_IMAGE_LIMITS,
+    ImageInfo,
+    capture_image_evidence,
+    clear_image_info_text_matching_body,
+    context_images,
+    enrich_content_with_image_info_for_chat,
+    enrich_image_info,
+    inherit_image_evidence,
+    is_image_evidence,
+    is_kept_outside_top_k,
+    top_k_keeping_kept,
 )
-from .imageprep import ImageLimits, PreparedImage, decode_query_image, prepare_image
-from .image_rerank import (
-    KEPT_BY_IMAGE_VECTOR, METADATA_KEPT_BY, MIN_IMAGE_KEEP_SCORE, ErrImagesUnsupported,
-    ImageLoader, ImageReranker, as_image_reranker, image_keep_score_for,
+from .retrieval.image_rerank import (
+    KEPT_BY_IMAGE_VECTOR,
+    METADATA_KEPT_BY,
+    MIN_IMAGE_KEEP_SCORE,
+    ErrImagesUnsupported,
+    ImageLoader,
+    ImageReranker,
+    as_image_reranker,
+    image_keep_score_for,
 )
-from .knowledge_image_reader import ImageFileService, ImageStorageBinding, KnowledgeImageReader
-from .elasticsearch_repository import ElasticsearchRetrieveRepository
-from .knowledgebase_search import QueryEmbeddingDimensionError, get_query_embedding, get_query_image_embedding
-from .hybrid_search import HybridSearchRecall
-from .hybrid_search_service import HybridSearchService
-from .knowledgebase_search_rerank import (
-    COMPOSITE_SCORE_KEY, DEFAULT_FALLBACK_MIN_SCORE, DEFAULT_MAX_CANDIDATES, DEFAULT_MMR_LAMBDA,
-    AbstractImageReranker, AbstractRerankModelService, AbstractReranker,
-    PassageLimiter, RankDocument, RankResult, RerankModel, RerankModelService, RerankResult, RerankRunOptions,
-    Reranker, RerankerConfig, RerankerIdentity, composite_score, fallback_min_score, max_passage_runes, pre_boost_score,
-    question_generation_off_ids, rerank, rerank_with_indices, search_result_knowledge_base_ids, select_mmr,
+from .retrieval.imageprep import ImageLimits, PreparedImage, decode_query_image, prepare_image
+from .retrieval.knowledge_image_reader import ImageFileService, ImageStorageBinding, KnowledgeImageReader
+from .retrieval.knowledgebase_search import (
+    QueryEmbeddingDimensionError,
+    get_query_embedding,
+    get_query_image_embedding,
 )
-from .knowledgebase_search_results import HydratedSearchResult
-from .postgres_search_result_repository import PostgresSearchResultRepository
-from .search_result_repository import (
-    ChunkChildrenRepository, ImageChildRepository, SearchChunk, SearchChunkRepository, SearchKnowledge,
-    SearchKnowledgeRepository, SearchResultRepository,
+from .retrieval.knowledgebase_search_fanout import (
+    CompositeRetrieveEngine,
+    VectorStoreBindingInvalidError,
+    VectorStoreUnavailableError,
 )
-from .knowledgebase_search_fanout import CompositeRetrieveEngine, VectorStoreBindingInvalidError, VectorStoreUnavailableError
-from .knowledgebase_search_storegroup import (
-    ChannelBuilder, EmbeddingModelIdentity, EmbeddingModelMismatchError, GroupRequest, KnowledgeBaseNotFoundError,
-    SearchKnowledgeBase, SearchKnowledgeBaseRepository,
-    SearchModelService, StoreEngineResolver, resolve_embedding_model_keys,
+from .retrieval.knowledgebase_search_rerank import (
+    COMPOSITE_SCORE_KEY,
+    DEFAULT_FALLBACK_MIN_SCORE,
+    DEFAULT_MAX_CANDIDATES,
+    DEFAULT_MMR_LAMBDA,
+    AbstractImageReranker,
+    AbstractReranker,
+    AbstractRerankModelService,
+    PassageLimiter,
+    RankDocument,
+    RankResult,
+    Reranker,
+    RerankerConfig,
+    RerankerIdentity,
+    RerankModel,
+    RerankModelService,
+    RerankResult,
+    RerankRunOptions,
+    composite_score,
+    fallback_min_score,
+    max_passage_runes,
+    pre_boost_score,
+    question_generation_off_ids,
+    rerank,
+    rerank_with_indices,
+    search_result_knowledge_base_ids,
+    select_mmr,
 )
-from .retriever import (
+from .retrieval.knowledgebase_search_results import HydratedSearchResult
+from .retrieval.knowledgebase_search_storegroup import (
+    ChannelBuilder,
+    EmbeddingModelIdentity,
+    EmbeddingModelMismatchError,
+    GroupRequest,
+    KnowledgeBaseNotFoundError,
+    SearchKnowledgeBase,
+    SearchKnowledgeBaseRepository,
+    SearchModelService,
+    StoreEngineResolver,
+    resolve_embedding_model_keys,
+)
+from .retrieval.postgres_search_result_repository import PostgresSearchResultRepository
+from .retrieval.query_contract import QueryContractError, validate_english_keyword_query, validate_retrieval_query
+from .retrieval.rerank_passage import (
+    DocumentChunkMetadata,
+    GeneratedQuestion,
+    clean_passage,
+    enriched_passage,
+    model_passage,
+    tokenize_simple,
+)
+from .retrieval.retriever import (
     DocumentChunk,
     IndexedChunk,
     IndexInfo,
@@ -55,35 +121,35 @@ from .retriever import (
     RetrieverType,
     SourceType,
 )
-from .retriever_config import DEFAULT_RERANK_THRESHOLD, DEFAULT_RETRIEVAL_TOP_K, MAX_REQUESTED_RESULTS, RetrievalConfig
-from .search import (
+from .retrieval.retriever_config import (
+    DEFAULT_RERANK_THRESHOLD,
+    DEFAULT_RETRIEVAL_TOP_K,
+    MAX_REQUESTED_RESULTS,
+    RetrievalConfig,
+)
+from .retrieval.search import (
     CitationSource,
     ContextMerger,
     DocumentSearch,
-    MatchedImage,
     ImageSearchParams,
     ImageSearchResult,
+    MatchedImage,
     SearchMode,
     SearchParams,
     SearchResult,
     SourceLocator,
     SourceLocators,
 )
-from .rerank_passage import DocumentChunkMetadata, GeneratedQuestion, clean_passage, enriched_passage, model_passage, tokenize_simple
-from .type.rerank import (
-    RERANK_MODEL_SOURCE_AUTO,
-    RERANK_MODEL_SOURCE_REQUEST,
-    RERANK_MODEL_SOURCE_TENANT,
-    ImageKnowledgeSearchOptions,
-    KnowledgeSearchOptions,
-    ImageRerankDiagnostics,
-    RerankDiagnostics,
-    RerankOptions,
-    RerankOutcome,
-    RetrievalMeta,
-    RetrievalResult,
-    is_rerank_enabled,
+from .retrieval.search_result_repository import (
+    ChunkChildrenRepository,
+    ImageChildRepository,
+    SearchChunk,
+    SearchChunkRepository,
+    SearchKnowledge,
+    SearchKnowledgeRepository,
+    SearchResultRepository,
 )
+from .retrieval.store_engine_registry import StoreEngineRegistry
 from .type.chatmanage import (
     PIPELINES,
     ChatManage,
@@ -97,9 +163,40 @@ from .type.chatmanage import (
     build_retrieval_pipeline,
     normalize_query_intent,
 )
+from .type.qa import (
+    AgentConfig,
+    Attachments,
+    ChatMessage,
+    ChatResponse,
+    EventBus,
+    EventEmitter,
+    EventHandler,
+    ExecutionContext,
+    History,
+    PipelineContext,
+    QAEvent,
+    QAInput,
+    QARequest,
+    SearchTarget,
+    SummaryConfig,
+    has_recall_threshold_override,
+)
+from .type.rerank import (
+    RERANK_MODEL_SOURCE_AUTO,
+    RERANK_MODEL_SOURCE_REQUEST,
+    RERANK_MODEL_SOURCE_TENANT,
+    ImageKnowledgeSearchOptions,
+    ImageRerankDiagnostics,
+    KnowledgeSearchOptions,
+    PipelineRerankOptions,
+    RerankDiagnostics,
+    RerankOptions,
+    RerankOutcome,
+    RetrievalMeta,
+    RetrievalResult,
+    is_rerank_enabled,
+)
 from .container import RagContainer, open_rag_container
-from .engine_factory import ElasticsearchStore, open_elasticsearch
-from .store_engine_registry import StoreEngineRegistry
 from .prompts import RagPrompts
 from .settings import (
     ElasticsearchSettings,
@@ -110,15 +207,23 @@ from .settings import (
     RagSettings,
 )
 from .chat_pipeline import (
+    ERR_GET_CHAT_MODEL,
+    ERR_GET_HISTORY,
+    ERR_MODEL_CALL,
+    ERR_RERANK,
+    ERR_SEARCH,
+    ERR_SEARCH_NOTHING,
+    ERR_TEMPLATE_EXECUTE,
+    ERR_TEMPLATE_PARSE,
     ChunkImageReader,
     EventManager,
     Handler,
     Next,
     PipelinePlugins,
     Plugin,
-    PluginError,
     PluginChatCompletion,
     PluginChatCompletionStream,
+    PluginError,
     PluginExtractEntity,
     PluginFilterTopK,
     PluginIntoChatMessage,
@@ -134,28 +239,19 @@ from .chat_pipeline import (
     PluginWebFetch,
     PluginWikiBoost,
     RerankKnowledgeBaseService,
-    ERR_GET_CHAT_MODEL,
-    ERR_GET_HISTORY,
-    ERR_MODEL_CALL,
-    ERR_RERANK,
-    ERR_SEARCH,
-    ERR_SEARCH_NOTHING,
-    ERR_TEMPLATE_EXECUTE,
-    ERR_TEMPLATE_PARSE,
 )
-from .qa_config import ConversationConfig
-from .query_contract import QueryContractError, validate_english_keyword_query, validate_retrieval_query
-from .qa_request import ImageAttachment, QARequestContext
-from .qa_fallback import FallbackModelService, StreamResponse
-from .qa_resolution import (
-    ListedKnowledge, QAKnowledgeBase, QAKnowledgeBaseRepository, QAKnowledgeRepository, QAModel, QAModelService,
+from .chat_pipeline.qa_config import ConversationConfig
+from .chat_pipeline.qa_fallback import FallbackModelService, StreamResponse
+from .chat_pipeline.qa_request import ImageAttachment, QARequestContext
+from .chat_pipeline.qa_resolution import (
+    ListedKnowledge,
+    QAKnowledgeBase,
+    QAKnowledgeBaseRepository,
+    QAKnowledgeRepository,
+    QAModel,
+    QAModelService,
 )
-from .session_knowledge_qa import KnowledgeQAService, TurnGuard, build_qa_pipeline
-from .type.qa import (
-    AgentConfig, Attachments, ChatMessage, ChatResponse, EventBus, EventEmitter, EventHandler, ExecutionContext,
-    History, PipelineContext, QAEvent, QAInput, QARequest, SearchTarget, SummaryConfig, has_recall_threshold_override,
-)
-from .type.rerank import PipelineRerankOptions
+from .chat_pipeline.session_knowledge_qa import KnowledgeQAService, TurnGuard, build_qa_pipeline
 
 __all__ = [
     "AbstractImageReranker",

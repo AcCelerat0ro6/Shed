@@ -56,7 +56,7 @@ from shed_agent.RAG.chat_pipeline import (
 from shed_agent.RAG.chat_pipeline.rerank import ChunkImageReader, RerankKnowledgeBaseService
 from shed_agent.RAG.chat_pipeline.search import TargetSearchService
 from shed_agent.RAG.chat_pipeline.web_search import WebSearchService
-from shed_agent.RAG.image_evidence import (
+from shed_agent.RAG.retrieval.image_evidence import (
     MAX_CONTEXT_IMAGES,
     VISION_IMAGE_LIMITS,
     capture_image_evidence,
@@ -64,21 +64,21 @@ from shed_agent.RAG.image_evidence import (
     image_infos,
     is_image_evidence,
 )
-from shed_agent.RAG.imageprep import prepare_image
-from shed_agent.RAG.image_rerank import ImageLoader
-from shed_agent.RAG.knowledge_image_reader import KnowledgeImageReader
-from shed_agent.RAG.knowledgebase_search import KnowledgeBaseRepository
-from shed_agent.RAG.knowledgebase_search_rerank import RerankModelService
-from shed_agent.RAG.qa_config import ConversationConfig
-from shed_agent.RAG.qa_resolution import QAKnowledgeRepository, build_search_targets, unique_ids
-from shed_agent.RAG.query_contract import (
+from shed_agent.RAG.retrieval.imageprep import prepare_image
+from shed_agent.RAG.retrieval.image_rerank import ImageLoader
+from shed_agent.RAG.retrieval.knowledge_image_reader import KnowledgeImageReader
+from shed_agent.RAG.retrieval.knowledgebase_search import KnowledgeBaseRepository
+from shed_agent.RAG.retrieval.knowledgebase_search_rerank import RerankModelService
+from shed_agent.RAG.chat_pipeline.qa_config import ConversationConfig
+from shed_agent.RAG.chat_pipeline.qa_resolution import QAKnowledgeRepository, build_search_targets, unique_ids
+from shed_agent.RAG.retrieval.query_contract import (
     QueryContractError,
     validate_english_keyword_query,
     validate_retrieval_query,
 )
-from shed_agent.RAG.retrieval_trace import LogTracer, RetrieveTracer
-from shed_agent.RAG.search import DocumentSearch, ImageSearchResult, SearchParams, SearchResult, SourceLocators
-from shed_agent.RAG.search_result_repository import (
+from shed_agent.RAG.retrieval.retrieval_trace import LogTracer, RetrieveTracer
+from shed_agent.RAG.retrieval.search import DocumentSearch, ImageSearchResult, SearchParams, SearchResult, SourceLocators
+from shed_agent.RAG.retrieval.search_result_repository import (
     SearchChunkRepository,
     SearchKnowledge,
     SearchKnowledgeRepository,

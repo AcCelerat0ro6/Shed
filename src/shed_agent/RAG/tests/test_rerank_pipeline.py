@@ -14,7 +14,7 @@ from shed_agent.RAG import (
     RerankerConfig, RerankerIdentity, SearchResult, composite_score, enriched_passage, fallback_min_score,
     image_keep_score_for, pre_boost_score, rerank, rerank_with_indices, select_mmr,
 )
-from shed_agent.RAG.knowledgebase_search_rerank import rerank_text
+from shed_agent.RAG.retrieval.knowledgebase_search_rerank import rerank_text
 
 
 def run(rows, scores, options=None, **kwargs):

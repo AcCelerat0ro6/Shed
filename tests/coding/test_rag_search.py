@@ -3,17 +3,47 @@ from dataclasses import asdict, replace
 import pytest
 
 from shed_agent.RAG import (
-    CitationSource, IndexWithScore, MatchType, RerankOptions, SearchMode, SearchParams,
+    CitationSource, ImageSearchParams, IndexWithScore, MatchType, RerankOptions, RetrievalScope,
+    RetrieveParams, RetrieverType, SearchMode, SearchParams,
     SearchResult, SourceLocator, SourceType,
 )
 
 
+def test_flat_retrieval_scope_across_request_types():
+    scope = RetrievalScope(knowledge_base_ids=("kb",), knowledge_ids=("paper-a",))
+    ids = asdict(scope)
+    assert ids == {"knowledge_base_ids": ("kb",), "knowledge_ids": ("paper-a",)}
+    for request in (
+        SearchParams(**ids),
+        ImageSearchParams(**ids, query_image=b"image"),
+        RetrieveParams(**ids, retriever_type=RetrieverType.KEYWORDS),
+    ):
+        assert isinstance(request, RetrievalScope)
+        assert "scope" not in asdict(request)
+        narrowed = replace(request, knowledge_ids=("paper-b",))
+        assert narrowed.knowledge_base_ids == ("kb",)
+        assert narrowed.knowledge_ids == ("paper-b",)
+        assert request.knowledge_ids == ("paper-a",)
+
+
+def test_reject_legacy_scope_arguments():
+    with pytest.raises(TypeError):
+        RetrievalScope(package="demo")
+    with pytest.raises(TypeError):
+        SearchParams(scope=RetrievalScope())
+    with pytest.raises(TypeError):
+        RetrieveParams(retriever_type=RetrieverType.KEYWORDS, scope=RetrievalScope())
+
+
 def test_search_request_zero_values():
+    assert asdict(RetrievalScope()) == {"knowledge_base_ids": None, "knowledge_ids": None}
+    physical = RetrieveParams(retriever_type=RetrieverType.VECTOR)
+    assert physical.knowledge_base_ids == physical.knowledge_ids == ()
     assert asdict(SearchParams()) == {
         "query_text": "", "query_embedding": None, "vector_threshold": 0.0, "keyword_threshold": 0.0,
         "match_count": 0, "disable_keywords_match": False, "disable_vector_match": False,
         "knowledge_ids": None, "tag_ids": None, "scope_tag_ids": None, "knowledge_base_ids": None,
-        "skip_context_enrichment": False, "rerank": None, "scope": None,
+        "skip_context_enrichment": False, "rerank": None,
     }
     assert asdict(RerankOptions()) == {"enabled": None, "model_id": "", "top_k": 0, "threshold": None}
     request = SearchParams(query_text="changes", knowledge_ids=(), tag_ids=(), scope_tag_ids=("trace",))

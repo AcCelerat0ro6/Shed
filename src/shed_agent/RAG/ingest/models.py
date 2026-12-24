@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..search import SourceLocator
+from ..retrieval.search import SourceLocator
 from ..settings import PDFParserBackend
 
 BBox = tuple[float, float, float, float]

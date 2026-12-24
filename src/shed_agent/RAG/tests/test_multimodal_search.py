@@ -16,12 +16,12 @@ from shed_agent.RAG import (
     RerankModel, RerankOptions, RetrieveParams, RetrieveResult, RetrieverType, SearchChunk, SearchKnowledge, SearchKnowledgeBase,
     SearchResult, SourceLocator, SourceType, get_query_image_embedding, open_elasticsearch, prepare_image,
 )
-from shed_agent.RAG.embedder import is_embed_query
-from shed_agent.RAG.knowledgebase_search_fanout import StoreGroup, retrieve_group
-from shed_agent.RAG.knowledgebase_search_rerank import rerank_text
-from shed_agent.RAG.knowledgebase_search_results import process_search_results
-from shed_agent.RAG.postgres_search_result_repository import PostgresSearchResultRepository
-from shed_agent.RAG.retrieval_trace import LogTracer
+from shed_agent.RAG.retrieval.embedder import is_embed_query
+from shed_agent.RAG.retrieval.knowledgebase_search_fanout import StoreGroup, retrieve_group
+from shed_agent.RAG.retrieval.knowledgebase_search_rerank import rerank_text
+from shed_agent.RAG.retrieval.knowledgebase_search_results import process_search_results
+from shed_agent.RAG.retrieval.postgres_search_result_repository import PostgresSearchResultRepository
+from shed_agent.RAG.retrieval.retrieval_trace import LogTracer
 
 
 def picture(fmt="PNG", size=(128, 128)):

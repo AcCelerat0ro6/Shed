@@ -13,7 +13,7 @@ __all__ = ["AgentPaths", "local_storage_root"]
 
 def local_storage_root(override: str | Path | None = None) -> Path:
     """Resolve the shared root for local RAG originals and images."""
-    configured = override or os.getenv("LOCAL_STORAGE_BASE_DIR")
+    configured = override or os.getenv("LOCAL_STORAGE_BASE_DIR", "").strip()
     return Path(configured or (AgentPaths().home / "storage")).expanduser().resolve()
 
 

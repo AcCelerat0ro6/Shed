@@ -5,7 +5,7 @@ from typing import get_type_hints
 import pytest
 
 from shed_agent import RAG
-from shed_agent.RAG import search
+from shed_agent.RAG.retrieval import search
 from shed_agent.RAG.types import rerank
 
 

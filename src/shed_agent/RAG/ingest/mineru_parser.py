@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 from PIL import Image
 
-from ..search import SourceLocator
+from ..retrieval.search import SourceLocator
 from ..settings import MinerUSettings, PDFParserBackend, PDFParserSettings
 from .inline_images import has_unresolved_inline_image
 from .models import (

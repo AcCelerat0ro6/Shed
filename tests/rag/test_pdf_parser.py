@@ -38,9 +38,9 @@ from shed_agent.RAG.ingest.text_cleaner import (  # noqa: E402
     is_table_caption,
     sanitize_block_text,
 )
-from shed_agent.RAG.knowledge_image_reader import _read_local  # noqa: E402
-from shed_agent.RAG.postgres_search_result_repository import _read_locator  # noqa: E402
-from shed_agent.RAG.search import SourceLocator  # noqa: E402
+from shed_agent.RAG.retrieval.knowledge_image_reader import _read_local  # noqa: E402
+from shed_agent.RAG.retrieval.postgres_search_result_repository import _read_locator  # noqa: E402
+from shed_agent.RAG.retrieval.search import SourceLocator  # noqa: E402
 
 
 @pytest.fixture(autouse=True)

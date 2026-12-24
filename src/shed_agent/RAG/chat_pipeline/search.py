@@ -1,79 +1,56 @@
-"""目标检索、关键词扩展及并行召回的阶段实现。"""
+"""文献检索流水线的目标搜索、本地查询扩展、联网检索与并行召回阶段插件。
+
+本模块实现 ``CHUNK_SEARCH`` 与 ``CHUNK_SEARCH_PARALLEL`` 两个核心编排阶段：
+- ``PluginSearch``：负责将请求解析为“整库合并目标”与“精读单文献/覆盖阈值受限目标”，
+  在多目标之间共享单次计算的查询文本或查询图片向量（向量编码失败时对支持关键词的库自动降级），
+  并提供本地低召回关键词扩展与可选联网检索（含 Span 追踪）；
+- ``PluginSearchParallel``：克隆请求分支，使用 ``asyncio.TaskGroup`` 并行驱动主分块检索、
+  可选实体图谱检索及宿主扩展召回插件，最后通过 ``remove_duplicate_results`` 去重并完整继承图像证据。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from ..image_evidence import inherit_image_evidence
-from ..knowledgebase_search_fanout import sanitize_for_log
-from ..knowledgebase_search_storegroup import SearchKnowledgeBase
-from ..qa_config import ConversationConfig
-from ..qa_resolution import build_search_targets
-from ..retrieval_trace import LogTracer, RetrieveTracer, current_retrieve_span
-from ..search import DocumentSearch, ImageSearchParams, SearchParams, SearchResult
+from ..retrieval.image_evidence import inherit_image_evidence
+from ..retrieval.knowledgebase_search_fanout import sanitize_for_log
+from ..retrieval.knowledgebase_search_storegroup import SearchKnowledgeBase
+from ..retrieval.retrieval_trace import LogTracer, RetrieveTracer, current_retrieve_span
+from ..retrieval.search import DocumentSearch, ImageSearchParams, SearchParams, SearchResult
 from ..type.chatmanage import ChatManage, EventType, PipelineRequest
 from ..type.qa import ExecutionContext, SearchTarget
 from .events import ERR_SEARCH, ERR_SEARCH_NOTHING, Next, Plugin, PluginError, StagePlugin
+from .qa_config import ConversationConfig
+from .qa_resolution import build_search_targets
 from .query_expansion import expand_queries
 from .web_search import (
     DEFAULT_WEB_SEARCH_MAX_RESULTS, WebSearchRequest, WebSearchResult, WebSearchService, convert_web_search_results,
 )
 
 if TYPE_CHECKING:
-    from ..search import ContextMerger
-    from ..search_result_repository import SearchChunkRepository, SearchKnowledgeRepository
-    from ..session_knowledge_qa import KnowledgeQAService
+    from ..retrieval.search import ContextMerger
+    from ..retrieval.search_result_repository import SearchChunkRepository, SearchKnowledgeRepository
     from .plugins import PluginSearchEntity
+    from .session_knowledge_qa import KnowledgeQAService
 
 logger = logging.getLogger(__name__)
 
 
-@runtime_checkable
-class TargetSearchService(Protocol):
-    """原始混合检索及其查询级能力，供多个目标复用同一向量。"""
-
-    async def get_knowledge_bases_by_ids(self, kb_ids: Sequence[str]) -> Sequence[SearchKnowledgeBase]: ...
-    async def get_query_embedding(self, kb_id: str, query_text: str) -> Sequence[float]: ...
-    async def hybrid_search(self, kb_id: str, params: SearchParams) -> list[SearchResult]: ...
-
-
-@runtime_checkable
-class ImageQueryEmbedder(Protocol):
-    async def get_query_image_embedding(self, kb_id: str, image: bytes) -> Sequence[float]: ...
-
-
-def _target_reports_embed_failure(kb: SearchKnowledgeBase | None) -> bool:
-    return kb is not None and (kb.knowledge_base_type == "faq" or (kb.vector_enabled and not kb.keyword_enabled))
-
-
-def _scope_target_params(target: SearchTarget, params: SearchParams) -> SearchParams | None:
-    if target.type == "knowledge" and not target.knowledge_ids:
-        return None
-    vector, keyword = target.recall_thresholds(params.vector_threshold, params.keyword_threshold)
-    return replace(
-        params, knowledge_base_ids=None, knowledge_ids=target.knowledge_ids if target.type == "knowledge" else None,
-        vector_threshold=vector, keyword_threshold=keyword, skip_context_enrichment=True, rerank=None,
-    )
-
-
-def _log_score_sample(action: str, results: Sequence[SearchResult]) -> None:
-    limit = 8
-    for index, row in enumerate(results[:limit]):
-        logger.info("Search %s index=%d chunk_id=%s score=%.4f match_type=%s",
-                    action, index, row.id, row.score, row.match_type)
-    if len(results) > limit:
-        logger.info("Search %s_summary total=%d logged=%d truncated=%d",
-                    action, len(results), limit, len(results) - limit)
+# ---------------------------------------------------------------------------
+# 核心检索与并行召回阶段插件
+# ---------------------------------------------------------------------------
 
 
 @dataclass(kw_only=True)
 class PluginSearch(StagePlugin):
+    """知识库目标检索阶段插件（``CHUNK_SEARCH``），支持共享查询向量、单目标隔离与本地扩展。"""
+
     knowledge_base_service: DocumentSearch | TargetSearchService
     knowledge_service: SearchKnowledgeRepository | None = None
     chunk_service: ContextMerger | None = None
@@ -87,7 +64,10 @@ class PluginSearch(StagePlugin):
     events = (EventType.CHUNK_SEARCH,)
 
     async def on_event(self, ctx: ExecutionContext, event: EventType, chat: ChatManage, next: Next) -> PluginError | None:
-        """执行知识库目标检索，并在有命中时交给下一插件。"""
+        """执行文献库目标检索，写入 ``chat.state.search_result`` 并在有命中时移交下一阶段。
+
+        若检索完全失败返回 ``ERR_SEARCH``；零命中返回 ``ERR_SEARCH_NOTHING`` 以触发上层兜底。
+        """
         ctx.check_cancelled()
         request = chat.request
         if not request.has_knowledge_scope():
@@ -127,23 +107,16 @@ class PluginSearch(StagePlugin):
         logger.warning("Search output session_id=%s result_count=0", request.session_id)
         return ERR_SEARCH_NOTHING
 
-    async def query_vector(self, kb_id: str, params: SearchParams) -> tuple[float, ...]:
-        backend = self.knowledge_base_service
-        if isinstance(params, ImageSearchParams) and params.query_image:
-            if not isinstance(backend, ImageQueryEmbedder):
-                raise ValueError("this deployment cannot embed a query image")
-            vector = tuple(await backend.get_query_image_embedding(kb_id, params.query_image))
-            if not vector:
-                raise ValueError("embedding model returned no vector for the query image")
-            return vector
-        if not isinstance(backend, TargetSearchService):
-            raise TypeError("the search backend does not expose query embeddings")
-        return tuple(await backend.get_query_embedding(kb_id, params.query_text))
-
     async def search_by_targets(
         self, ctx: ExecutionContext, chat: ChatManage,
     ) -> tuple[list[SearchResult], Exception | None]:
-        """共享一个查询向量，并发检索整库合并范围和各个指定版本范围。"""
+        """预计算共享查询向量，并发检索整库合并目标与各个受限文献目标。
+
+        降级规则：
+            - 以图搜图向量化失败直接报错返回（图像检索无关键词降级路径）；
+            - 纯文本向量化失败时，对开启关键词通道的普通文献库自动关闭向量通道降级为 BM25 检索，
+              对无关键词兜底的纯向量/FAQ 库记录首个错误。
+        """
         ctx.check_cancelled()
         targets = chat.request.search_targets
         if not targets:
@@ -163,9 +136,7 @@ class PluginSearch(StagePlugin):
             except Exception:
                 logger.warning("Search batch_kb_fetch_error", exc_info=True)
 
-        # 所有库共享同一模型。首个配置了模型的库用于解析共享查询向量。
-        anchor = next((t.knowledge_base_id for t in targets
-                       if t.knowledge_base_id in kbs and kbs[t.knowledge_base_id].embedding_model_id), None)
+        anchor = embedding_anchor(targets, kbs)
         results: list[SearchResult] = []
         first_error = None
         needs_embedding = not params.disable_vector_match and not params.query_embedding
@@ -200,8 +171,12 @@ class PluginSearch(StagePlugin):
 
         async with asyncio.TaskGroup() as tasks:
             if needs_embedding and image_query and anchor is None:
-                # 元数据未能定位模型时，仍需为每个目标获取图像向量。
+                # 无法通过库元数据定位共享模型时，逐目标按需计算图像查询向量。
                 for target in targets:
+                    kb = kbs.get(target.knowledge_base_id)
+                    if kb is not None and not kb.vector_enabled:
+                        first_error = first_error or ValueError("image search requires vector retrieval")
+                        continue
                     tasks.create_task(collect(partial(self._search_image_target, ctx, target, params)))
             else:
                 full_kb_ids: list[str] = []
@@ -223,32 +198,10 @@ class PluginSearch(StagePlugin):
         logger.info("Search kb_result_summary total_hits=%d", len(results))
         return results, first_error
 
-    async def _search_combined(
-        self, ctx: ExecutionContext, kb_ids: tuple[str, ...], params: SearchParams,
-    ) -> list[SearchResult]:
-        ctx.check_cancelled()
-        try:
-            rows = await self._hybrid_search(kb_ids[0], params)
-        except Exception as error:
-            logger.warning("Search combined_kb_search_error kb_ids=%s error=%s", kb_ids, error)
-            raise
-        logger.info("Search combined_kb_result kb_ids=%s hit_count=%d", kb_ids, len(rows))
-        return rows
-
-    async def _search_image_target(
-        self, ctx: ExecutionContext, target: SearchTarget, params: SearchParams,
-    ) -> list[SearchResult]:
-        ctx.check_cancelled()
-        try:
-            vector = await self.query_vector(target.knowledge_base_id, params)
-        except Exception as error:
-            raise _embedding_error(target.knowledge_base_id, "cannot embed the query image", error) from error
-        return await self.search_single_target(ctx, target, replace(params, query_embedding=vector))
-
     async def search_single_target(
         self, ctx: ExecutionContext, target: SearchTarget, params: SearchParams,
     ) -> list[SearchResult]:
-        """单独检索受限目标，将版本过滤及其阈值覆盖下推到混合检索。"""
+        """单独检索受限目标（指定文献列表或禁用召回阈值的目标），并将过滤与阈值覆盖下推至混合检索。"""
         ctx.check_cancelled()
         scoped = _scope_target_params(target, params)
         if scoped is None:
@@ -265,13 +218,22 @@ class PluginSearch(StagePlugin):
         logger.info("Search kb_result kb_id=%s target_type=%s hit_count=%d", target.knowledge_base_id, target.type, len(rows))
         return rows
 
-    async def _hybrid_search(self, kb_id: str, params: SearchParams) -> list[SearchResult]:
+    async def query_vector(self, kb_id: str, params: SearchParams) -> tuple[float, ...]:
+        """按请求形态（图片查询或文本查询）通过底层后端计算不可变查询向量元组。"""
         backend = self.knowledge_base_service
-        if isinstance(backend, TargetSearchService):
-            return await backend.hybrid_search(kb_id, params)
-        return await backend.search(replace(params, knowledge_base_ids=params.knowledge_base_ids or (kb_id,)))
+        if isinstance(params, ImageSearchParams) and params.query_image:
+            if not isinstance(backend, ImageQueryEmbedder):
+                raise ValueError("this deployment cannot embed a query image")
+            vector = tuple(await backend.get_query_image_embedding(kb_id, params.query_image))
+            if not vector:
+                raise ValueError("embedding model returned no vector for the query image")
+            return vector
+        if not isinstance(backend, TargetSearchService):
+            raise TypeError("the search backend does not expose query embeddings")
+        return tuple(await backend.get_query_embedding(kb_id, params.query_text))
 
     async def run_query_expansion(self, ctx: ExecutionContext, chat: ChatManage) -> list[SearchResult]:
+        """在主召回不足时，基于本地关键词扩展变体以 0.8 倍关键词阈值并发补搜各目标知识库。"""
         params = chat.recall_params()
         targets = chat.request.search_targets
         logger.info("Search recall_low current=%d threshold=%d", len(chat.state.search_result or ()), params.match_count)
@@ -287,7 +249,7 @@ class PluginSearch(StagePlugin):
         expansion = SearchParams(
             match_count=max(params.match_count, chat.request.effective_rerank_top_k) * 2,
             vector_threshold=params.vector_threshold, keyword_threshold=params.keyword_threshold * 0.8,
-            disable_vector_match=True, scope=params.scope, tag_ids=params.tag_ids, scope_tag_ids=params.scope_tag_ids,
+            disable_vector_match=True, tag_ids=params.tag_ids, scope_tag_ids=params.scope_tag_ids,
         )
         jobs = len(variants) * len(targets)
         cap = max(1, min(16, jobs))
@@ -327,6 +289,7 @@ class PluginSearch(StagePlugin):
     async def search_web_if_enabled(
         self, ctx: ExecutionContext, request: PipelineRequest, query: str,
     ) -> list[SearchResult]:
+        """当开启联网搜索且配置了提供商时，在独立 Span 内发起外部网页检索并转换为标准证据。"""
         ctx.check_cancelled()
         if not request.web_search_enabled or self.web_search_service is None:
             return []
@@ -359,39 +322,46 @@ class PluginSearch(StagePlugin):
         logger.info("Search web_hits hit_count=%d", len(results))
         return results
 
+    # -----------------------------------------------------------------------
+    # 内部底层检索调用辅助方法
+    # -----------------------------------------------------------------------
 
-def _embedding_error(kb_id: str, reason: str, cause: Exception) -> RuntimeError:
-    error = RuntimeError(f"knowledge base {kb_id} {reason}: {cause}")
-    error.__cause__ = cause
-    return error
+    async def _search_combined(
+        self, ctx: ExecutionContext, kb_ids: tuple[str, ...], params: SearchParams,
+    ) -> list[SearchResult]:
+        """对未施加特殊阈值覆盖的整库目标集合发起一次合并混合检索。"""
+        ctx.check_cancelled()
+        try:
+            rows = await self._hybrid_search(kb_ids[0], params)
+        except Exception as error:
+            logger.warning("Search combined_kb_search_error kb_ids=%s error=%s", kb_ids, error)
+            raise
+        logger.info("Search combined_kb_result kb_ids=%s hit_count=%d", kb_ids, len(rows))
+        return rows
 
+    async def _search_image_target(
+        self, ctx: ExecutionContext, target: SearchTarget, params: SearchParams,
+    ) -> list[SearchResult]:
+        """为单个目标独立计算查询图片向量后执行单目标检索。"""
+        ctx.check_cancelled()
+        try:
+            vector = await self.query_vector(target.knowledge_base_id, params)
+        except Exception as error:
+            raise _embedding_error(target.knowledge_base_id, "cannot embed the query image", error) from error
+        return await self.search_single_target(ctx, target, replace(params, query_embedding=vector))
 
-def remove_duplicate_results(results: Sequence[SearchResult | None]) -> list[SearchResult]:
-    seen = set()
-    signatures: dict[str, int] = {}
-    unique: list[SearchResult] = []
-    for row in results:
-        if row is None or row.id in seen:
-            continue
-        content = " ".join(row.content.lower().split())
-        if content:
-            signature = hashlib.md5(content.encode("utf-8"), usedforsecurity=False).hexdigest()
-            if signature in signatures:
-                index = signatures[signature]
-                unique[index] = inherit_image_evidence(unique[index], row)
-                continue
-            signatures[signature] = len(unique)
-        seen.add(row.id)
-        unique.append(row)
-    return unique
-
-
-async def _noop() -> None:
-    return None
+    async def _hybrid_search(self, kb_id: str, params: SearchParams) -> list[SearchResult]:
+        """自适应调用 ``TargetSearchService.hybrid_search`` 或通用 ``DocumentSearch.search``。"""
+        backend = self.knowledge_base_service
+        if isinstance(backend, TargetSearchService):
+            return await backend.hybrid_search(kb_id, params)
+        return await backend.search(replace(params, knowledge_base_ids=params.knowledge_base_ids or (kb_id,)))
 
 
 @dataclass(kw_only=True)
 class PluginSearchParallel(StagePlugin):
+    """多路并行召回阶段插件（``CHUNK_SEARCH_PARALLEL``），隔离各分支状态并在汇聚时内容去重。"""
+
     search_plugin: PluginSearch
     knowledge_base_service: DocumentSearch | TargetSearchService | None = None
     knowledge_service: SearchKnowledgeRepository | None = None
@@ -402,12 +372,13 @@ class PluginSearchParallel(StagePlugin):
     knowledge_repo: SearchKnowledgeRepository | None = None
     graph_repo: object | None = None
     search_entity_plugin: PluginSearchEntity | None = None
-    # 额外召回插件声明自己的事件，每一路有独立状态，按注册顺序合并。
+    # 宿主扩展召回插件各自声明激活事件，通过 clone() 获得独立状态并按注册顺序合并结果。
     additional_recall_plugins: tuple[Plugin, ...] = ()
 
     events = (EventType.CHUNK_SEARCH_PARALLEL,)
 
     async def on_event(self, ctx: ExecutionContext, event: EventType, chat: ChatManage, next: Next) -> PluginError | None:
+        """并行驱动主文献检索、可选实体检索及额外召回分支，汇总去重结果并写回 ``chat.state``。"""
         ctx.check_cancelled()
         if not chat.needs_retrieval():
             logger.info("SearchParallel skip session_id=%s reason=intent_no_search", chat.request.session_id)
@@ -447,3 +418,108 @@ class PluginSearchParallel(StagePlugin):
         if not chat.state.search_result:
             return errors[0] or ERR_SEARCH_NOTHING
         return await next()
+
+
+# ---------------------------------------------------------------------------
+# 底层搜索后端能力协议与公开去重函数
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class TargetSearchService(Protocol):
+    """支持多目标共享查询向量的原始混合检索后端协议。"""
+
+    async def get_knowledge_bases_by_ids(self, kb_ids: Sequence[str]) -> Sequence[SearchKnowledgeBase]:
+        """批量查询知识库元数据以定位共享向量模型及关键词降级资格。"""
+        ...
+
+    async def get_query_embedding(self, kb_id: str, query_text: str) -> Sequence[float]:
+        """为共享向量空间的检索目标计算查询文本向量。"""
+        ...
+
+    async def hybrid_search(self, kb_id: str, params: SearchParams) -> list[SearchResult]:
+        """对指定主知识库执行不带重排的混合召回与水合。"""
+        ...
+
+
+@runtime_checkable
+class ImageQueryEmbedder(Protocol):
+    """可选的查询图片向量化能力协议，供以图搜图检索目标调用。"""
+
+    async def get_query_image_embedding(self, kb_id: str, image: bytes) -> Sequence[float]:
+        """使用目标知识库的多模态模型编码查询图片。"""
+        ...
+
+
+def embedding_anchor(targets: Sequence[SearchTarget], kbs: Mapping[str, SearchKnowledgeBase]) -> str | None:
+    """按请求顺序选择首个允许向量检索且绑定了模型的库。"""
+    for target in targets:
+        kb = kbs.get(target.knowledge_base_id)
+        if kb is not None and kb.has_embedding_model:
+            return kb.id
+    return None
+
+
+def remove_duplicate_results(results: Sequence[SearchResult | None]) -> list[SearchResult]:
+    """按分块 ID 与归一化正文 MD5 签名双重去重，去重时将被丢弃项的多模态图像证据继承至保留项。"""
+    seen = set()
+    signatures: dict[str, int] = {}
+    unique: list[SearchResult] = []
+    for row in results:
+        if row is None or row.id in seen:
+            continue
+        content = " ".join(row.content.lower().split())
+        if content:
+            signature = hashlib.md5(content.encode("utf-8"), usedforsecurity=False).hexdigest()
+            if signature in signatures:
+                index = signatures[signature]
+                unique[index] = inherit_image_evidence(unique[index], row)
+                continue
+            signatures[signature] = len(unique)
+        seen.add(row.id)
+        unique.append(row)
+    return unique
+
+
+# ---------------------------------------------------------------------------
+# 内部目标参数构造、日志采样与错误包装辅助函数
+# ---------------------------------------------------------------------------
+
+
+def _target_reports_embed_failure(kb: SearchKnowledgeBase | None) -> bool:
+    """判断知识库在向量化失败时是否无法降级至关键词召回（FAQ 库或仅开启向量通道的库）。"""
+    return kb is not None and (kb.knowledge_base_type == "faq" or (kb.vector_enabled and not kb.keyword_enabled))
+
+
+def _scope_target_params(target: SearchTarget, params: SearchParams) -> SearchParams | None:
+    """为单个 ``SearchTarget`` 派生限定文献范围与生效召回阈值的 ``SearchParams`` 副本。"""
+    if target.type == "knowledge" and not target.knowledge_ids:
+        return None
+    vector, keyword = target.recall_thresholds(params.vector_threshold, params.keyword_threshold)
+    return replace(
+        params, knowledge_base_ids=None, knowledge_ids=target.knowledge_ids if target.type == "knowledge" else None,
+        vector_threshold=vector, keyword_threshold=keyword, skip_context_enrichment=True, rerank=None,
+    )
+
+
+def _log_score_sample(action: str, results: Sequence[SearchResult]) -> None:
+    """输出前 8 条检索命中的得分与匹配类型日志采样。"""
+    limit = 8
+    for index, row in enumerate(results[:limit]):
+        logger.info("Search %s index=%d chunk_id=%s score=%.4f match_type=%s",
+                    action, index, row.id, row.score, row.match_type)
+    if len(results) > limit:
+        logger.info("Search %s_summary total=%d logged=%d truncated=%d",
+                    action, len(results), limit, len(results) - limit)
+
+
+def _embedding_error(kb_id: str, reason: str, cause: Exception) -> RuntimeError:
+    """构造附带知识库 ID 与原始异常链的向量化失败错误。"""
+    error = RuntimeError(f"knowledge base {kb_id} {reason}: {cause}")
+    error.__cause__ = cause
+    return error
+
+
+async def _noop() -> None:
+    """并行子分支调用插件时使用的空 ``next`` 占位协程。"""
+    return None

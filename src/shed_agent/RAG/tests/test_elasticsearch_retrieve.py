@@ -12,7 +12,6 @@ from shed_agent.RAG import (
     ElasticsearchSettings,
     MatchType,
     RagSettings,
-    RetrievalScope,
     RetrieveParams,
     RetrieverType,
     open_elasticsearch,
@@ -108,7 +107,7 @@ def test_default_container_initializes_index_and_runs_both_legs_concurrently():
     asyncio.run(run())
 
 
-def test_version_scope_pages_before_recall_and_preserves_legacy_mapping():
+def test_id_filters_use_legacy_keyword_mapping_without_aggregation():
     async def run():
         searches = []
 
@@ -117,15 +116,6 @@ def test_version_scope_pages_before_recall_and_preserves_legacy_mapping():
                 return httpx.Response(200, json={"version": {"number": "8.19.6"}})
             body = json.loads(request.content)
             searches.append(body)
-            if "aggs" in body:
-                after = body["aggs"]["versions"]["composite"].get("after")
-                if after is None:
-                    versions = {"buckets": [{"key": {"version": "2.10"}}, {"key": {"version": "2.10rc1"}}],
-                                "after_key": {"version": "2.10rc1"}}
-                else:
-                    assert after == {"version": "2.10rc1"}
-                    versions = {"buckets": [{"key": {"version": "2.8"}}, {"key": {"version": "2.9"}}]}
-                return httpx.Response(200, json={"aggregations": {"versions": versions}})
             # WeKnora 的历史行允许缺失 is_enabled，且不一定带有原文。
             return httpx.Response(200, json={"hits": {"hits": [
                 {"_id": "old", "_score": 2.0, "_source": {"chunk_id": "a", "content": "api"}},
@@ -134,15 +124,16 @@ def test_version_scope_pages_before_recall_and_preserves_legacy_mapping():
         async with open_elasticsearch(ElasticsearchSettings(), transport=httpx.MockTransport(respond)) as store:
             repo = ElasticsearchRetrieveRepository(store)
             batch, = await repo.retrieve(RetrieveParams(
-                retriever_type=RetrieverType.KEYWORDS, query="api", top_k=1, knowledge_ids=("release",),
-                scope=RetrievalScope("demo", "2.9", "2.10", doc_types=("api",)),
+                retriever_type=RetrieverType.KEYWORDS, query="api", top_k=1,
+                knowledge_base_ids=("papers",), knowledge_ids=("paper-a", "paper-b"),
             ))
-        filters = searches[-1]["query"]["bool"]["filter"][0]["bool"]["must"]
+        body, = searches
+        assert "aggs" not in body
+        filters = body["query"]["bool"]["filter"][0]["bool"]["must"]
         assert filters == [
-            {"terms": {"knowledge_id.keyword": ["release"]}}, {"term": {"package.keyword": "demo"}},
-            {"terms": {"doc_type.keyword": ["api"]}}, {"terms": {"version.keyword": ["2.10", "2.10rc1", "2.9"]}},
+            {"terms": {"knowledge_base_id.keyword": ["papers"]}},
+            {"terms": {"knowledge_id.keyword": ["paper-a", "paper-b"]}},
         ]
-        assert searches[0]["query"]["bool"]["filter"][0]["bool"]["must"] == filters[:-1]
         assert batch.error is None and batch.results[0].chunk is None and batch.results[0].score == 2.0
 
     asyncio.run(run())

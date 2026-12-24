@@ -14,7 +14,7 @@ from shed_agent.RAG import (
     SearchKnowledgeBase, SearchParams, SearchResult, SearchTarget, has_recall_threshold_override,
     question_generation_off_ids, search_result_knowledge_base_ids,
 )
-from shed_agent.RAG.retrieval_trace import current_retrieve_span, summarize_passage_previews, summarize_search_results
+from shed_agent.RAG.retrieval.retrieval_trace import current_retrieve_span, summarize_passage_previews, summarize_search_results
 from shed_agent.RAG.types.rerank import PipelineRerankOptions as CompatPipelineRerankOptions
 
 

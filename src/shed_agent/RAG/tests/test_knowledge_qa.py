@@ -15,10 +15,10 @@ from shed_agent.RAG import (
 )
 from shed_agent.RAG.chat_pipeline.events import ERR_RERANK, ERR_SEARCH_NOTHING
 from shed_agent.RAG.chat_pipeline.plugins import PluginLoadHistory
-from shed_agent.RAG.qa_config import apply_agent_overrides
-from shed_agent.RAG.qa_fallback import StreamResponse
-from shed_agent.RAG.qa_resolution import ListedKnowledge
-from shed_agent.RAG.retrieval_trace import current_retrieve_span
+from shed_agent.RAG.chat_pipeline.qa_config import apply_agent_overrides
+from shed_agent.RAG.chat_pipeline.qa_fallback import StreamResponse
+from shed_agent.RAG.chat_pipeline.qa_resolution import ListedKnowledge
+from shed_agent.RAG.retrieval.retrieval_trace import current_retrieve_span
 
 
 FULL = [E.LOAD_HISTORY, E.MEMORY_RECALL, E.QUERY_UNDERSTAND, E.CHUNK_SEARCH_PARALLEL, E.CHUNK_RERANK,

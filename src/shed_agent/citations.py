@@ -22,7 +22,7 @@ from typing import Any
 
 from shed_core.hooks import ToolResultHook, UserInputHook
 
-from shed_agent.RAG.search import SearchResult, SourceLocator, SourceLocators
+from shed_agent.RAG.retrieval.search import SearchResult, SourceLocator, SourceLocators
 
 logger = logging.getLogger(__name__)
 

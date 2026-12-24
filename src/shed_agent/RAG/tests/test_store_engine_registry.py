@@ -7,7 +7,7 @@ from shed_agent.RAG import (
     RetrieveParams, RetrieveResult, RetrieverEngineParams, RetrieverEngineType, RetrieverType,
     StoreEngineRegistry, VectorStoreUnavailableError,
 )
-from shed_agent.RAG import store_engine_registry as registry_module
+from shed_agent.RAG.retrieval import store_engine_registry as registry_module
 
 
 class Engine:

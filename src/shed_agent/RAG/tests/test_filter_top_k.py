@@ -12,7 +12,7 @@ from shed_agent.RAG import (
     top_k_keeping_kept,
 )
 from shed_agent.RAG.chat_pipeline.merge_overlap import MergeHit, chunk_trusted
-from shed_agent.RAG.qa_config import apply_agent_overrides
+from shed_agent.RAG.chat_pipeline.qa_config import apply_agent_overrides
 
 
 STAGE = EventType.FILTER_TOP_K
@@ -24,7 +24,8 @@ def test_registered_stage_filters_highest_available_result_set(selected):
     best = SearchResult(id="high", score=.9)
     rows = [SearchResult(id="low", score=.2), best]
     unchosen = [SearchResult(id="raw", score=0), SearchResult(id="raw-high", score=1)]
-    state = PipelineState(**{name: [] for name in fields[:fields.index(selected)]})
+    # 尚未执行的阶段保持 None。空列表是有效的过滤结果。
+    state = PipelineState()
     for name in fields[fields.index(selected) + 1:]:
         setattr(state, name, unchosen.copy())
     setattr(state, selected, rows)
@@ -44,6 +45,19 @@ def test_registered_stage_filters_highest_available_result_set(selected):
     assert state.truncation == RetrievalTruncation(stage=RetrievalStage.FILTER_TOP_K, candidates=2)
     for name in fields[fields.index(selected) + 1:]:
         assert getattr(state, name) == unchosen
+
+
+@pytest.mark.parametrize("selected", ["merge_result", "rerank_result"])
+def test_empty_stage_preserves_raw_candidates_without_promoting_them(selected):
+    raw = [SearchResult(id="low", score=.2), SearchResult(id="high", score=.9)]
+    state = PipelineState(search_result=raw.copy(), rerank_result=raw.copy())
+    setattr(state, selected, [])
+    chat = ChatManage(request=PipelineRequest(rerank_top_k=1), state=state)
+    asyncio.run(PluginFilterTopK().on_event(ExecutionContext(), STAGE, chat, AsyncMock(return_value=None)))
+    assert state.effective_results == [] and state.truncation is None
+    assert state.search_result == raw
+    if selected == "merge_result":
+        assert state.rerank_result == raw
 
 
 @pytest.mark.parametrize("top_k", [-1, 0, 10])

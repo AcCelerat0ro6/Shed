@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from shed_agent import RAG
-from shed_agent.RAG import image_evidence, knowledge_image_reader, knowledgebase_search_rerank
+from shed_agent.RAG.retrieval import image_evidence, knowledge_image_reader, knowledgebase_search_rerank
 
 
 def source(chunk_id="p", kind="text", **kwargs):
@@ -103,9 +103,8 @@ def test_query_image_through_request_branch_and_recall():
     # A supported declared MIME has precedence at the wire boundary, as in qa.go.
     assert RAG.decode_query_image("data:image/gif;base64," + encoded) == (data, "image/gif")
     options = RAG.KnowledgeSearchOptions(match_count=4, vector_threshold=.25).with_encoded_query_image(encoded)
-    scope = RAG.RetrievalScope("lib", to_version="2")
     request = RAG.PipelineRequest.from_knowledge_search_options(
-        RAG.SearchParams(scope=scope, query_embedding=[.9]), options)
+        RAG.SearchParams(knowledge_base_ids=("lib",), knowledge_ids=("paper-a",), query_embedding=[.9]), options)
     assert request.query_image == data and request.query_image_media_type == "image/png"
     assert request.search.query_embedding is None
     search = replace(request.search, query_embedding=[.4], query_text="user text")
@@ -116,7 +115,8 @@ def test_query_image_through_request_branch_and_recall():
     params = branch.recall_params()
     params.validate()
     assert branch.request.effective_rerank_top_k == 4
-    assert (params.scope, params.vector_threshold, params.match_count) == (scope, .25, 50)
+    assert (params.knowledge_base_ids, params.knowledge_ids) == (("lib",), ("paper-a",))
+    assert (params.vector_threshold, params.match_count) == (.25, 50)
     assert (params.query_image, params.query_image_media_type, params.query_embedding) == (data, "image/png", (.4,))
     assert params.query_text == "new text" and request.images == ("first",)
     assert branch.request.chat_model_supports_vision and branch.request.vlm_model_id == "vision"
@@ -130,13 +130,13 @@ def test_query_image_through_request_branch_and_recall():
 @pytest.mark.parametrize("inherit_image", [False, True])
 def test_pipeline_request_explicit_empty_image_clears_image_and_vector(inherit_image):
     data = png_bytes()
-    scope = RAG.RetrievalScope("lib", to_version="2")
+    scope = dict(knowledge_base_ids=("lib",), knowledge_ids=("paper-a",))
     search = RAG.ImageSearchParams(query_text="keep the text", query_image=data, query_image_media_type="image/png",
-                                   query_embedding=(.4,), scope=scope)
+                                   query_embedding=(.4,), **scope)
     if inherit_image:
         request = RAG.PipelineRequest(search=search)
     else:
-        request = RAG.PipelineRequest(search=RAG.SearchParams(query_text=search.query_text, scope=scope),
+        request = RAG.PipelineRequest(search=RAG.SearchParams(query_text=search.query_text, **scope),
                                       query_image=data, query_image_media_type="image/png")
         request = replace(request, search=replace(request.search, query_embedding=(.4,)))
     assert request.query_image == data and request.search.query_embedding == (.4,)
@@ -148,7 +148,8 @@ def test_pipeline_request_explicit_empty_image_clears_image_and_vector(inherit_i
     assert cleared.query_image == params.query_image == b""
     assert cleared.query_image_media_type == params.query_image_media_type == ""
     assert params.query_embedding is None
-    assert (params.query_text, params.scope) == ("keep the text", scope)
+    assert params.query_text == "keep the text"
+    assert (params.knowledge_base_ids, params.knowledge_ids) == (("lib",), ("paper-a",))
     assert request.query_image == data and request.search.query_embedding == (.4,)
 
 

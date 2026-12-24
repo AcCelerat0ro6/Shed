@@ -18,7 +18,7 @@ from statistics import median
 from threading import Lock
 from typing import TYPE_CHECKING, TypeVar
 
-from ..search import SourceLocator
+from ..retrieval.search import SourceLocator
 from .inline_images import has_unresolved_inline_image
 from .models import BBox, ExtractedImage, PDFParseError, PDFParseOptions, PreparedPDFDocument, SourceBlock, StoredImage
 from .source_remap import TextEdit, remap_source_blocks, rewrite_markdown

@@ -1197,7 +1197,6 @@ dependencies = [
 rag = [
     { name = "asyncpg" },
     { name = "jieba" },
-    { name = "packaging" },
     { name = "pymupdf" },
 ]
 
@@ -1217,7 +1216,6 @@ requires-dist = [
     { name = "jieba", marker = "extra == 'rag'", specifier = "==0.42.1" },
     { name = "mcp", specifier = ">=2.0.0,<2.1" },
     { name = "openai", specifier = ">=2.50.0" },
-    { name = "packaging", marker = "extra == 'rag'" },
     { name = "pillow", specifier = ">=12.3.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pymupdf", marker = "extra == 'rag'", specifier = ">=1.25,<2" },

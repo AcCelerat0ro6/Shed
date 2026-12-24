@@ -9,7 +9,7 @@ import pytest
 from shed_agent.RAG import (
     ChatManage, CitationSource, CompositeRetrieveEngine, EventManager, EventType, ExecutionContext, HybridSearchRecall,
     HybridSearchService, ImageSearchParams, ImageSearchResult, IndexWithScore, MatchType, MatchedImage, PipelinePlugins,
-    PipelineRequest, PipelineState, PluginSearch, PluginSearchParallel, RetrievalScope, RetrieveResult, RetrieverType,
+    PipelineRequest, PipelineState, PluginSearch, PluginSearchParallel, RetrieveResult, RetrieverType,
     SearchChunk, SearchKnowledge, SearchKnowledgeBase, SearchParams, SearchResult, SearchTarget, SourceType,
 )
 from shed_agent.RAG.chat_pipeline import ERR_SEARCH, ERR_SEARCH_NOTHING, WebSearchRequest, WebSearchResult
@@ -77,6 +77,19 @@ def test_combined_and_version_searches_share_embedding_with_independent_scopes()
         assert (override.vector_threshold, override.keyword_threshold) == (0, 0)
         assert override.query_embedding is combined.query_embedding
         assert all(p.match_count == 30 and p.rerank is None and p.skip_context_enrichment for p in submitted.values())
+
+    asyncio.run(run())
+
+
+def test_disabled_vector_target_never_encodes_image():
+    async def run():
+        backend = SearchBackend(library("a", vector_enabled=False))
+        plugin = PluginSearch(knowledge_base_service=backend)
+        chat = request(SearchTarget("knowledge_base", "a"), query_image=b"image")
+        rows, error = await plugin.search_by_targets(ExecutionContext(), chat)
+        assert not rows and error is not None
+        backend.get_query_image_embedding.assert_not_awaited()
+        backend.get_query_embedding.assert_not_awaited()
 
     asyncio.run(run())
 
@@ -320,10 +333,9 @@ def test_expansion_from_image_search_sends_text_params_and_uses_request_top_k(re
                     return [SearchResult(id="hit")]
                 raise ConnectionError("store unavailable")
 
-        scope = RetrievalScope(package="lib")
         params = ImageSearchParams(
             query_text='How can I compare "vision models"?', query_image=b"image", query_embedding=(1, 2),
-            match_count=10, rerank=rerank, scope=scope,
+            match_count=10, rerank=rerank, knowledge_base_ids=("lib",),
         )
         chat = request(
             SearchTarget("knowledge", "lib", ("v2",)), SearchTarget("knowledge", "lib"), params=params,
@@ -334,7 +346,8 @@ def test_expansion_from_image_search_sends_text_params_and_uses_request_top_k(re
         hits = await plugin.run_query_expansion(ExecutionContext(), chat)
         assert [(row.id, row.knowledge_base_id) for row in hits] == [("hit", "lib")]
         assert len(backend.calls) == len(expand_queries(params.query_text, params.query_text))
-        assert all(row.match_count == 20 and row.scope == scope and row.skip_context_enrichment for row in backend.calls)
+        assert all(row.match_count == 20 and row.knowledge_base_ids == ("lib",) and row.skip_context_enrichment
+                   for row in backend.calls)
         assert all(row.knowledge_ids == ("v2",) and row.disable_vector_match for row in backend.calls)
         assert all(row.query_embedding is None and row.rerank is None for row in backend.calls)
         assert chat.request.search.query_image == b"image"

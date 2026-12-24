@@ -5,8 +5,8 @@ from unittest.mock import Mock
 import pytest
 
 from shed_agent.RAG import Embedder, QueryEmbeddingDimensionError, get_query_embedding
-from shed_agent.RAG.embedder import is_embed_query
-from shed_agent.RAG.knowledgebase_search import EmbeddingModelService, KnowledgeBaseRepository
+from shed_agent.RAG.retrieval.embedder import is_embed_query
+from shed_agent.RAG.retrieval.knowledgebase_search import EmbeddingModelService, KnowledgeBaseRepository
 
 
 @pytest.fixture

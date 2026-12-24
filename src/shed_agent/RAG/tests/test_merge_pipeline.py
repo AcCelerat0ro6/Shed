@@ -99,6 +99,16 @@ def test_knowledge_search_fallback_budget_is_independent_of_rerank_enabled(optio
                                      if expected < 25 else None)
 
 
+def test_empty_completed_stage_never_falls_back_to_recall():
+    state = PipelineState(search_result=[SearchResult(id="raw")], rerank_result=[])
+    chat = ChatManage(state=state)
+    assert PluginMerge().select_input_results(chat) == []
+    assert state.effective_results == []
+    state.rerank_result = [SearchResult(id="ranked")]
+    state.merge_result = []
+    assert state.effective_results == []
+
+
 @pytest.mark.parametrize("intent", [QueryIntent.GREETING, QueryIntent.KB_SEARCH])
 def test_skip_and_empty_pass_through_without_storing_merge_result(intent):
     chat = ChatManage(state=PipelineState(intent=intent))

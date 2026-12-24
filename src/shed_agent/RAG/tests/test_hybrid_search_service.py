@@ -9,13 +9,13 @@ import pytest
 from shed_agent.RAG import (
     CitationSource, CompositeRetrieveEngine, EmbeddingModelIdentity, HybridSearchRecall, HybridSearchService, IndexWithScore,
     MatchType, RagContainer, RankResult, RerankDiagnostics, RerankModel, RerankOptions, RerankOutcome,
-    RetrievalConfig, RetrievalScope, RetrieveResult, RetrieverType, SearchChunk, SearchKnowledge,
+    RetrievalConfig, RetrieveResult, RetrieverType, SearchChunk, SearchKnowledge,
     SearchKnowledgeBase, SearchParams, SearchResult, SourceType, resolve_embedding_model_keys,
 )
-from shed_agent.RAG.knowledgebase_search_fusion import fuse_or_deduplicate
-from shed_agent.RAG.knowledgebase_search_rerank import rerank_text
-from shed_agent.RAG.knowledgebase_search_results import process_search_results
-from shed_agent.RAG.rerank_passage import clean_passage, enriched_passage, tokenize_simple
+from shed_agent.RAG.retrieval.knowledgebase_search_fusion import fuse_or_deduplicate
+from shed_agent.RAG.retrieval.knowledgebase_search_rerank import rerank_text
+from shed_agent.RAG.retrieval.knowledgebase_search_results import process_search_results
+from shed_agent.RAG.retrieval.rerank_passage import clean_passage, enriched_passage, tokenize_simple
 
 VECTOR = RetrieverType.VECTOR
 KEYWORDS = RetrieverType.KEYWORDS
@@ -267,12 +267,13 @@ def test_rerank_caps_ordinary_candidates_stably_and_scores_graph_rows(caplog):
         assert tracer.start_span.return_value.finish.call_args.args[0]["max_candidates"] == 200
         assert "trimmed 201 rerank passages to the model's 4-character limit" in caplog.text
 
-    caplog.set_level("INFO", logger="shed_agent.RAG.knowledgebase_search_rerank")
+    caplog.set_level("INFO", logger="shed_agent.RAG.retrieval.knowledgebase_search_rerank")
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("scope_params", [
-    {}, {"scope": RetrievalScope("lib")}, {"scope": RetrievalScope("lib", to_version="2")}, {"knowledge_ids": ("v2",)},
+    {}, {"knowledge_base_ids": ("lib",)}, {"knowledge_ids": ("v2",)},
+    {"knowledge_base_ids": ("lib",), "knowledge_ids": ("v2",)},
 ])
 @pytest.mark.parametrize(("best", "outcome"), [
     (-.2, RerankOutcome.ALL_BELOW_THRESHOLD), (.1499, RerankOutcome.ALL_BELOW_THRESHOLD),
@@ -301,7 +302,7 @@ def test_hybrid_rerank_fallback_floor_is_independent_of_scope(scope_params, best
 def test_legacy_index_can_omit_kb_id_but_untyped_rows_cannot_seed_or_join_context():
     async def run():
         async def retrieve(request):
-            assert request.scope.package == "lib"
+            assert request.knowledge_base_ids == ("lib",)
             return [RetrieveResult(retriever_type=KEYWORDS, results=[
                 hit("conflicting", 4, channel=KEYWORDS, kb_id="other"),
                 hit("untyped", 3.5, channel=KEYWORDS),
@@ -316,7 +317,7 @@ def test_legacy_index_can_omit_kb_id_but_untyped_rows_cannot_seed_or_join_contex
             "neighbor": chunk("neighbor", kind=""),
         })
         rows = await search.search(SearchParams(
-            query_text="upgrade", disable_vector_match=True, scope=RetrievalScope("lib", "1", "2"),
+            query_text="upgrade", disable_vector_match=True, knowledge_base_ids=("lib",),
         ))
         assert [(row.id, row.match_type, row.knowledge_base_id) for row in rows] == [
             ("legacy", MatchType.KEYWORDS, "lib"),
@@ -332,7 +333,7 @@ def test_passage_reads_serialized_generated_questions_and_logs_damaged_metadata(
     )
     assert enriched_passage(row, False) == "The source paragraph\n\nHow do I migrate?; What changed?"
     assert enriched_passage(row, True) == "The source paragraph"
-    with caplog.at_level("WARNING", logger="shed_agent.RAG.rerank_passage"):
+    with caplog.at_level("WARNING", logger="shed_agent.RAG.retrieval.rerank_passage"):
         for value in ("{broken", '"invalid root"', '{"generated_questions":[{"question":false}]}'):
             assert enriched_passage(replace(row, chunk_metadata=value), False) == "The source paragraph"
     assert len(caplog.records) == 3
@@ -451,7 +452,7 @@ def test_faq_filter_reads_stored_negative_questions(metadata, excluded):
 
 @pytest.mark.parametrize("iterative", [False, True])
 def test_faq_deadline_cancels_the_database_read(iterative, monkeypatch):
-    from shed_agent.RAG import knowledgebase_search_faq as faq
+    from shed_agent.RAG.retrieval import knowledgebase_search_faq as faq
 
     async def run():
         kb = SearchKnowledgeBase(id="lib", knowledge_base_type="faq")
@@ -510,10 +511,18 @@ def test_empty_service_response_has_a_list(options):
 
 
 def test_primary_kb_resolution_preserves_request_precedence():
-    params = SearchParams(scope=RetrievalScope("package"))
-    assert params.primary_knowledge_base_id() == "package"
+    params = SearchParams(knowledge_ids=("paper-a",))
+    assert params.primary_knowledge_base_id() == ""
     assert params.primary_knowledge_base_id("host") == "host"
     assert replace(params, knowledge_base_ids=("override",)).primary_knowledge_base_id("host") == "override"
+
+
+def test_search_without_explicit_or_default_library_stops_before_recall():
+    recall = Mock()
+    search = HybridSearchService(recall=recall, repo=Mock(), results=Mock())
+    with pytest.raises(ValueError, match="primary knowledge base"):
+        asyncio.run(search.search(SearchParams(query_text="evidence", knowledge_ids=("paper-a",))))
+    recall._recall.assert_not_called()
 
 
 def test_public_embedding_keys_resolve_each_model_once_and_fall_back_to_id():

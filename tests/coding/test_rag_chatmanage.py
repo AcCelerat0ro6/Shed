@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from shed_agent.RAG import RerankDiagnostics, RerankOptions, RetrievalScope, SearchParams, SearchResult
+from shed_agent.RAG import RerankDiagnostics, RerankOptions, SearchParams, SearchResult
 from shed_agent.RAG.type import MIGRATION_DOCS_INTENT, IntentDecision, IntentSource
 from shed_agent.RAG.type.chatmanage import (
     ChatManage, EventType, PipelineBuilder, PipelineRequest, PipelineState, QueryIntent, RetrievalStage,
@@ -46,9 +46,8 @@ def test_explicit_tool_and_unclassified_requests_retrieve():
 
 
 def test_recall_preserves_scope_and_invalidates_embedding_after_rewrite():
-    scope = RetrievalScope("demo", "1.0", "2.0", doc_types=("release",))
     base = SearchParams(
-        query_text="what changed?", scope=scope, knowledge_base_ids=("demo-kb",), knowledge_ids=("v2",),
+        query_text="what changed?", knowledge_base_ids=("demo-kb",), knowledge_ids=("v2",),
         tag_ids=("release",), query_embedding=(0.4,), vector_threshold=0.2, keyword_threshold=0.1,
         match_count=25, disable_keywords_match=True, rerank=RerankOptions(model_id="rr"),
     )
