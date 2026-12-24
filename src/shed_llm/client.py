@@ -34,6 +34,17 @@ class LLM:
         self._provider: Provider = provider_cls(config)
         self.config = config
 
+    async def aclose(self) -> None:
+        """关闭由当前客户端创建的异步和同步 SDK 连接池。"""
+        async_client = getattr(self._provider, "async_client", None)
+        client = getattr(self._provider, "client", None)
+        try:
+            if async_client is not None:
+                await async_client.close()
+        finally:
+            if client is not None:
+                client.close()
+
     @property
     def model(self) -> str:
         """返回当前配置的默认模型名称。"""

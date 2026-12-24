@@ -25,6 +25,7 @@ rag = ["asyncpg>=0.30,<1", "jieba==0.42.1", "pymupdf>=1.25,<2"]
 
 [project.scripts]
 shed = "shed_agent.cli:main"
+shed-rag-worker = "shed_agent.rag_worker:main"
 
 [dependency-groups]
 dev = [
