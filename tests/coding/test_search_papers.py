@@ -9,9 +9,13 @@ import json
 import struct
 import zlib
 from collections.abc import Sequence
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from shed_core.context import ContextManager, budget_tool_results
 from shed_core.events import AgentEnd, MessageEnd, MessageUpdate
@@ -19,6 +23,8 @@ from shed_core.hooks import HookRegistry, ToolCallHook, ToolResultHook, UserInpu
 from shed_core.loop import CancellationToken, run_agent_loop
 from shed_core.registry import ToolRegistry
 from shed_core.session import Session
+from shed_core.tools import ToolResult
+from shed_core.tools.core import DEFAULT_TOOL_MAX_BYTES, DEFAULT_TOOL_MAX_LINES
 from shed_llm import Config, Message, StreamChunk, ToolCall
 from shed_llm.providers.openai import OpenAIProvider
 
@@ -36,6 +42,11 @@ from shed_agent import (
     make_search_papers_tool,
 )
 from shed_agent.rpc_server import RpcServer
+from shed_agent.tools.search_papers import _EvidenceText, _ExtractedContextImage
+from shed_agent.RAG.chat_pipeline import PluginMerge, PluginWebFetch, convert_web_search_results
+from shed_agent.RAG.chat_pipeline.web_search import WebSearchResult
+from shed_agent.RAG.retrieval.imageprep import PreparedImage
+from shed_agent.RAG.type.rerank import RerankDiagnostics, RerankOutcome
 from shed_agent.RAG import (
     CitationSource,
     ImageSearchResult,
@@ -351,12 +362,20 @@ def test_search_papers_returns_multimodal_images_via_context_images():
         assert res.data[0]["type"] == "text"
         assert "Figure 1 corresponds to [c1]" in res.data[0]["text"]
         assert "**Image caption:** Figure 1: Overview of Self-RAG" in res.data[0]["text"]
+        assert res.meta["citations"]["c1"]["text"] == ""
+        original, notes = res.data[0]["text"].split("[Unverified Context — do not cite]")
+        assert "Image caption" not in original and "Image caption" in notes
         assert res.data[1]["type"] == "image"
         assert res.data[1]["mime_type"] == "image/png"
         assert base64.b64decode(res.data[1]["data"]).startswith(b"\x89PNG")
         # ToolResult.serialize() 原样保留多模态列表不被字符串截断破坏
         assert res.serialize() == res.data
         assert res.meta["image_count"] == 1
+
+        service._image_bytes = b"invalid"
+        failed = await tool.execute({"query": "Self-RAG architecture figure"})
+        assert failed.ok and failed.meta["citations"] == {} and not failed.meta["images"]
+        assert "No citable passage" in failed.data and "[c1]" not in failed.data
 
     asyncio.run(_run())
 
@@ -791,6 +810,393 @@ def test_citation_registry_prevents_cross_turn_misbinding_and_blocks_unverified(
     assert resumed.reserve_handle(hit_b) == "c8"
     assert "c7" in resumed.expired_handles
     assert "c1" not in resumed.expired_handles
+
+
+def test_citation_verified_requires_an_explicit_boolean():
+    source = SearchResult(id="t", knowledge_id="doc", knowledge_base_id="kb", content="Original")
+    entry = CitationEntry.from_search_result("c1", source)
+    assert entry.verified is False
+    assert CitationEntry(handle="c1", chunk_id="t", knowledge_id="doc", knowledge_base_id="kb").verified is False
+    assert CitationEntry.from_dict({}).verified is False
+    for value in (False, "false", "true", 1, 0, None, True):
+        registry = CitationRegistry()
+        registry.register_from_meta({"citations": {"c1": {**entry.to_dict(), "verified": value}}})
+        rendered = registry.validate_and_render("Answer [c1]")
+        assert bool(rendered.citations) is (value is True)
+        assert rendered.unverified_handles == (() if value is True else ("c1",))
+
+
+def test_generated_sources_remain_uncitable_even_with_ids_and_a_first_paragraph_parent():
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    source = CitationSource(
+        chunk_id="t", knowledge_id="p", knowledge_base_id="kb", chunk_type="text", chunk_index=0,
+        text="# Summary\nAuthor abstract. ![plot](fig://a)", source_locators=(SourceLocator(type="pdf", page=1),),
+        image_info=json.dumps([{"url": "fig://a", "caption": "Model caption", "ocr_text": "OCR 99"}]),
+    )
+    text = ImageSearchResult(primary_source=source, matched_content="Generated question?")
+    enriched = replace(text, source_locators=(SourceLocator(type="pdf", page=1, quote="OCR 99"),))
+    derived = tuple(SearchResult(
+        id=kind, knowledge_id="p", knowledge_base_id="kb", chunk_type=kind,
+        content=f"Generated {kind}", parent_chunk_id="t",
+    ) for kind in ("summary", "table_summary", "image_ocr", "image_caption", "image_vector"))
+    clues, meta, _ = runtime._format_evidence_and_citations(derived)
+    assert not meta and "[c1]" not in clues and "No citable passage" in clues
+
+    merged = text.with_context("Mixed text", citation_sources=(enriched, *derived))
+    for row in (enriched, merged):
+        output, meta, _ = runtime._format_evidence_and_citations([row])
+        assert list(meta) == ["c1"] and meta["c1"]["verified"] is True
+        assert meta["c1"]["text"] == source.text and meta["c1"]["source_locators"] == [{"type": "pdf", "page": 1}]
+        body, notes = output.split("[Unverified Context — do not cite]")
+        assert source.text in body and "Generated" not in body and "Generated question" not in output
+        for note in ("Model caption", "OCR 99"):
+            assert note in notes and note not in body
+
+
+@pytest.mark.parametrize("long_text", ["行\n" * 1980, "字" * 17000], ids=["line-limit", "utf8-limit"])
+def test_citations_follow_complete_serialized_blocks(long_text):
+    registry = CitationRegistry()
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]), citation_registry=registry)
+    first = SearchResult(id="first", knowledge_id="p", knowledge_base_id="kb", chunk_type="text",
+                         knowledge_title="Title [c2]", content="Literal [c2] in the paper.\n" * 25)
+    big = replace(first, id="big", content="oversized-start" + long_text)
+    last = replace(first, id="last", content="Short passage after the cut.")
+    merged = first.with_context("merged", citation_sources=(first, big, last))
+    text, meta, _ = runtime._format_evidence_and_citations([merged])
+    assert ToolResult(ok=True, data=text).serialize() == text
+    assert "Output truncated" in text and "oversized-start" not in text
+    assert "Title [c2]" in text and list(meta) == ["c1", "c3"]
+    assert first.content in text and last.content in text
+    assert [item["chunk_id"] for item in meta.values()] == ["first", "last"]
+    assert not registry.snapshot()
+    registry.register_from_meta({"citations": meta})
+    assert registry.get("c2") is None
+    assert registry.validate_and_render("[c2]").invalid_handles == ("c2",)
+
+    # 同轮重试可以引用新保留的块，但不能让前一次被跳过的编号复活。
+    retry, second, _ = runtime._format_evidence_and_citations([big, last])
+    assert big.content in retry and list(second) == ["c4", "c3"]
+    registry.register_from_meta({"citations": second})
+    assert registry.validate_and_render("[c2] [c4]").invalid_handles == ("c2",)
+    assert registry.get("c4").chunk_id == "big"
+
+
+def test_abandoned_local_handle_is_not_reused_and_late_registration_is_rejected():
+    src = SearchResult(id="s", knowledge_id="p", knowledge_base_id="kb", chunk_type="text", content="Full text")
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    bad_header = replace(src, knowledge_title="超" * 18000)
+    _, meta, _ = runtime._format_evidence_and_citations([bad_header, src])
+    assert list(meta) == ["c2"]
+
+    registry = CitationRegistry()
+    reserved = registry.reserve_handle(src)
+    registry.begin_turn()
+    assert not registry.register_entries([CitationEntry.from_search_result(reserved, src, verified=True)])
+    assert registry.get(reserved) is None
+
+
+def test_unverified_nonempty_content_is_retained_as_clues():
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    src = SearchResult(id="faq", knowledge_id="p", knowledge_base_id="kb", chunk_type="faq", content="FAQ content")
+    rows = [src, replace(src, id="col", chunk_type="table_column", content="Column content"),
+            replace(src, id="", chunk_type="", content="Missing ID"),
+            replace(src, id="t", chunk_type="text", knowledge_base_id="", content="Missing library"),
+            replace(src, id="", knowledge_title="Empty row", content="  \n")]
+    text, meta, _ = runtime._format_evidence_and_citations(rows)
+    assert not meta and "No citable passage" in text and "Empty row" not in text
+    for row in rows[:-1]:
+        assert f"{row.chunk_type or 'unverified'}: {row.content}" in text
+
+
+class _FakeWebSearch:
+    def __init__(self, results):
+        self.results = results
+        self.queries = []
+
+    async def resolve(self, provider_id):
+        assert provider_id == "mock"
+        return self
+
+    async def search(self, request):
+        self.queries.append(request.query)
+        return self.results
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_web_search_hit_survives_the_pipeline_without_a_paper_handle(parallel):
+    web = _FakeWebSearch([WebSearchResult(title="Online article", url="https://example.org", snippet="Online clue")])
+    config = SearchPapersConfig(default_kb_ids=("kb_papers",), enable_rerank=False,
+                                web_search_provider_id="mock", use_parallel_search=parallel)
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]), web_search_service=web, config=config)
+    local = asyncio.run(runtime.execute(query="local only"))
+    assert local.ok and not web.queries
+    result = asyncio.run(runtime.execute(query="diagram", use_web=True))
+    assert web.queries == ["diagram"]
+    assert result.ok and result.meta["citations"] == {}
+    assert "web_search:" in result.data and "Online clue" in result.data and "do not cite" in result.data
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("local_year", [2024, None, 2018])
+def test_web_publication_year_is_filtered_before_top_k_even_with_local_prefilter(parallel, local_year):
+    doc = SearchKnowledge(id="p", knowledge_base_id="kb_papers", title="Local",
+                          metadata={"year": local_year, "tags": ["research"]})
+    hit = SearchResult(id="s", knowledge_id="p", knowledge_base_id="kb_papers", chunk_type="text",
+                       score=.9, content="Local paragraph")
+    web = _FakeWebSearch([
+        WebSearchResult(title="Outdated", url="https://example.org/1", published_at=datetime(2018, 1, 1)),
+        WebSearchResult(title="Undated", url="https://example.org/2"),
+        WebSearchResult(title="Recent", url="https://example.org/3",
+                        published_at=datetime(2025, 5, 1, tzinfo=timezone.utc)),
+    ])
+    keep_local = local_year == 2024
+    service = _FakeSearchService([hit])
+    config = SearchPapersConfig(default_kb_ids=("kb_papers",), enable_rerank=False, rerank_top_k=2 if keep_local else 1,
+                                web_search_provider_id="mock", use_parallel_search=parallel)
+    runtime = SearchPapersRuntime(search_service=service, knowledge_repo=_FakeKnowledgeRepo([doc]),
+                                  web_search_service=web, config=config)
+    result = asyncio.run(runtime.execute(query="recent", use_web=True, year_range=(2024, 2026)))
+    assert result.ok and result.meta["diagnostics"]["filter_status"] == "applied"
+    assert "Outdated" not in result.data and "Undated" not in result.data
+    assert "web_search: Recent" in result.data
+    assert ("Local paragraph" in result.data) == keep_local
+    assert list(result.meta["citations"]) == (["c1"] if keep_local else [])
+    if local_year == 2018:
+        for scope in ({"paper_ids": ["p"]}, {"tags": ["research"]}):
+            scoped = asyncio.run(runtime.execute(query="restricted", use_web=True, year_range=(2024, 2026), **scope))
+            assert scoped.ok and scoped.meta["diagnostics"]["filter_status"] == "no_matches"
+        assert not service.hybrid_calls
+        assert web.queries == ["recent"]
+
+
+def test_undated_web_hit_does_not_inherit_a_year_from_a_local_document_id():
+    url = "https://example.org/no-date"
+    doc = SearchKnowledge(id=url, knowledge_base_id="other", title="Unrelated", metadata={"year": 2025})
+    runtime = SearchPapersRuntime(
+        search_service=_FakeSearchService([]), knowledge_repo=_FakeKnowledgeRepo([doc]),
+        web_search_service=_FakeWebSearch([WebSearchResult(title="Undated", url=url)]),
+        config=SearchPapersConfig(default_kb_ids=("kb_papers",), enable_rerank=False, web_search_provider_id="mock"),
+    )
+    result = asyncio.run(runtime.execute(query="test", use_web=True, year_range=(2024, 2026)))
+    assert not result.ok and result.meta["diagnostics"]["filter_status"] == "unsupported"
+
+
+def test_web_rows_added_after_recall_must_pass_the_year_filter_before_merge():
+    class Fetch(PluginWebFetch):
+        async def on_event(self, ctx, event, chat, next):
+            chat.state.search_result.extend(convert_web_search_results([
+                WebSearchResult(title="Expired", url="https://example.org/old", published_at=datetime(2018, 1, 1)),
+                WebSearchResult(title="Current", url="https://example.org/new", published_at=datetime(2026, 1, 1)),
+            ]))
+            return await next()
+
+    doc = SearchKnowledge(id="p", knowledge_base_id="kb_papers", title="Local", metadata={"year": 2024})
+    hit = SearchResult(id="s", knowledge_id="p", knowledge_base_id="kb_papers", content="Local paragraph")
+    web = _FakeWebSearch([])
+    runtime = SearchPapersRuntime(
+        search_service=_FakeSearchService([hit]), knowledge_repo=_FakeKnowledgeRepo([doc]),
+        web_search_service=web, web_fetch_plugin=Fetch(web_search=web),
+        config=SearchPapersConfig(default_kb_ids=("kb_papers",), enable_rerank=False,
+                                  web_search_provider_id="mock", rerank_top_k=2),
+    )
+    result = asyncio.run(runtime.execute(query="test", use_web=True, year_range=(2024, 2026)))
+    assert result.ok and "Local paragraph" in result.data and "Current" in result.data
+    assert "Expired" not in result.data
+
+
+def _figure(row_index=0, *, chunk_id="vec", kb="kb", url="local://plot.png"):
+    return _ExtractedContextImage(
+        image=PreparedImage(_make_tiny_png(), "image/png"), row_index=row_index,
+        chunk_id=chunk_id, knowledge_base_id=kb, url=url,
+    )
+
+
+def test_merge_inherits_image_and_binds_pg_markdown_despite_ocr_and_caption():
+    async def run():
+        url = "local://plot.png"
+        info = json.dumps([{"url": url, "caption": "Caption ABC", "ocr_text": "OCR XYZ"}])
+        text = CitationSource(chunk_id="text", knowledge_id="p", knowledge_base_id="kb_papers",
+                              text=f"Original paragraph. ![plot]({url})", chunk_index=1, chunk_type="text",
+                              parent_chunk_id="parent")
+        parent = replace(text, chunk_id="parent", chunk_type="parent_text", parent_chunk_id=None)
+        vec = replace(text, chunk_id="vec", chunk_type="image_vector", text="Caption ABC",
+                      parent_chunk_id="text", image_info=info)
+        cap = replace(vec, chunk_id="cap", chunk_type="image_caption")
+        ocr = replace(vec, chunk_id="ocr", chunk_type="image_ocr", text="OCR XYZ")
+        repo = _FakeChunkRepo([SearchChunk(source=s) for s in (parent, text, vec, cap, ocr)])
+        hits = [SearchResult(primary_source=text, score=.96), ImageSearchResult(primary_source=vec, score=.8)]
+        merged, = await PluginMerge(chunk_repo=repo).merge(hits)
+        assert merged.id == "text" and merged.matched_images[0].chunk_id == "vec"
+        assert {s.id for s in merged.citable_sources} == {"text", "cap", "ocr"}
+        assert not next(s for s in merged.citable_sources if s.id == "text").image_info
+
+        runtime = SearchPapersRuntime(search_service=_FakeSearchService(hits), chunk_repo=repo,
+                                      config=SearchPapersConfig(default_kb_ids=("kb_papers",), enable_rerank=False))
+        result = await runtime.execute(query="plot")
+        output, image = result.serialize()
+        assert list(result.meta["citations"]) == ["c1"] and result.meta["citations"]["c1"]["text"] == text.text
+        assert result.meta["images"][0]["handles"] == ["c1"] and result.meta["images"][0]["verified"]
+        assert "[c1]" in image["label"] and "Figure 1 corresponds to [c1]" in output["text"]
+        assert output["text"].count("Caption ABC") == output["text"].count("OCR XYZ") == 1
+
+    asyncio.run(run())
+
+
+def test_binding_only_considers_eligible_sources_before_budget_and_requires_a_library():
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    url = "local://plot(1).png"
+    info = json.dumps([{"url": url}])
+    a = ImageSearchResult(id="a", knowledge_id="p", knowledge_base_id="kb", chunk_type="text",
+                          content=f'![plot]({url} "A title")')
+    b = replace(a, id="b", content="Oversized " + "A" * DEFAULT_TOOL_MAX_BYTES, image_info=info)
+    ocr = replace(a, id="ocr", content="OCR data", chunk_type="image_ocr", image_info=info)
+    hidden = replace(a, id="code", content=f"`![code]({url})`")
+    row = a.with_context("merged", citation_sources=(a, ocr, hidden))
+    images = [_figure(url=url), _figure(url=url, kb="", chunk_id="a"), _figure(url=url, kb="other")]
+    _, _, bindings = runtime._format_evidence_bundle([row], extracted_images=images)
+    assert [img.handles for img in bindings] == [("c1",), (), ()]
+    _, _, positions = runtime._format_evidence_bundle([row], image_positions=[0])
+    assert positions[0].handles == () and "未核实来源" in positions[0].label
+
+    ambiguous = replace(row, citation_sources=(a, b, ocr))
+    output, meta, bindings = runtime._format_evidence_bundle([ambiguous], extracted_images=[images[0]])
+    assert "Output truncated" in output and list(meta) == ["c1"]
+    assert not bindings[0].handles and "Figure 1 corresponds to 未核实来源" in output
+
+
+def test_direct_text_figure_binding_requires_matching_url():
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    src = SearchResult(id="t1", knowledge_id="p", knowledge_base_id="kb", chunk_type="text",
+                       content="Plain text without a figure.")
+    image = _figure(chunk_id="t1", url="local://unrelated-page9.png")
+    output, meta, bindings = runtime._format_evidence_bundle([src], extracted_images=[image])
+    assert list(meta) == ["c1"] and bindings[0].handles == ()
+    assert "Figure 1 corresponds to 未核实来源" in output
+
+
+@pytest.mark.parametrize("url, suffix", [
+    ("local://images/doc/fig (1)", ""),
+    ('local://images/doc/fig "1"', ""),
+    ("local://images/doc/plot.png", ' "title"'),
+])
+def test_markdown_image_binding_preserves_known_paths_and_optional_titles(url, suffix):
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    src = SearchResult(id="s", knowledge_id="p", knowledge_base_id="kb", chunk_type="text",
+                       content=f"![plot]({url}{suffix})")
+    for chunk_id in ("s", "vec"):
+        image = _figure(chunk_id=chunk_id, url=url)
+        _, _, bindings = runtime._format_evidence_bundle([src], extracted_images=[image])
+        assert bindings[0].handles == ("c1",)
+
+
+@pytest.mark.parametrize("image_row", [0, 1])
+def test_repeated_image_vector_uses_attached_figure_without_leaking_proxy_text(image_row):
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    image = _figure(image_row)
+    src = ImageSearchResult(id="vec", knowledge_id="p", knowledge_base_id="kb", chunk_type="image_vector",
+                            image_info=json.dumps([{"url": image.url}]), content="Vector proxy description")
+    rows = [src.with_context(title, citation_sources=(src,)) for title in ("first window", "next window")]
+    output, meta, bindings = runtime._format_evidence_bundle(rows, extracted_images=[image])
+    assert output.count("Attached figure 1") == 1 and bindings[0].handles == ("c1",)
+    assert list(meta) == ["c1"] and meta["c1"]["text"] == ""
+    assert src.content not in output and "Unverified Context" not in output
+
+
+@pytest.mark.parametrize("shared_registry", [True, False])
+def test_repeated_source_is_emitted_once_and_can_bind_a_later_figure(shared_registry):
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]),
+                                  citation_registry=CitationRegistry() if shared_registry else None)
+    src = SearchResult(id="s", knowledge_id="p", knowledge_base_id="kb", chunk_type="text",
+                       content="Original " + "B" * 27000 + " ![plot](local://plot.png)", score=.9)
+    first = src.with_context("First window", citation_sources=(src,))
+    later = replace(first, id="another", score=.5, citation_sources=(replace(src, score=.5),))
+    text, meta, bindings = runtime._format_evidence_bundle([first, later], extracted_images=[_figure(1)])
+    assert text.count("Original") == 1 and "Output truncated" not in text
+    assert list(meta) == ["c1"] and meta["c1"]["score"] == .9
+    assert bindings[0].handles == ("c1",) and "Figure 1 corresponds to [c1]" in text
+
+
+@pytest.mark.parametrize("by_lines", [True, False])
+def test_budget_prioritizes_notices_and_figure_lines_over_body_and_hints(monkeypatch, by_lines):
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    src = ImageSearchResult(id="s", knowledge_id="p", knowledge_base_id="kb", chunk_type="text", content="See plot.",
+                            image_info=json.dumps([{"url": "local://plot.png"}]))
+    padding = "A\n" * 1989 if by_lines else "A" * 51010
+    large = replace(src, id="more", content="Additional " + padding)
+    note = replace(src, id="note", chunk_type="summary", content="N" * DEFAULT_TOOL_MAX_BYTES)
+    monkeypatch.setattr(_EvidenceText, "_NOTICE", "[已截断]" * 4)
+    output, meta, bindings = runtime._format_evidence_bundle(
+        [src, large, note], extracted_images=[_figure(chunk_id="s")],
+        notices=["Excluded paper_ids outside selected knowledge bases."],
+        diagnostics=RerankDiagnostics(outcome=RerankOutcome.THRESHOLD_DEGRADED, top_score=.1),
+    )
+    assert "Retrieval notices:" in output and "Relevance degraded" in output and "Excluded paper_ids" in output
+    assert bindings[0].handles == ("c1",) and "Figure 1 corresponds to [c1]" in output
+    assert "Additional" not in output and list(meta) == ["c1"]
+    assert _EvidenceText._NOTICE in output and ToolResult(ok=True, data=output).serialize() == output
+    assert len(output.splitlines()) <= DEFAULT_TOOL_MAX_LINES and len(output.encode()) <= DEFAULT_TOOL_MAX_BYTES
+
+
+def test_utf8_truncation_notice_fits_exactly_and_an_oversized_first_block_stays_out():
+    class Budget(_EvidenceText):
+        _NOTICE = "[内容已截断]"
+
+    limit = DEFAULT_TOOL_MAX_BYTES - len(Budget._NOTICE.encode()) - 2
+    budget = Budget()
+    assert not budget.append("a" * (limit + 1))
+    assert budget.append("a" * limit)
+    output = budget.render()
+    assert len(output.encode()) == DEFAULT_TOOL_MAX_BYTES
+    assert output.endswith(Budget._NOTICE) and ToolResult(ok=True, data=output).serialize() == output
+
+
+def test_long_scope_notice_below_total_limit_leaves_room_for_a_complete_passage():
+    doc = SearchKnowledge(id="p", knowledge_base_id="kb_papers", title="Local")
+    src = SearchResult(id="s", knowledge_id="p", knowledge_base_id="kb_papers", chunk_type="text", content="文" * 2000)
+    runtime = SearchPapersRuntime(
+        search_service=_FakeSearchService([src]), knowledge_repo=_FakeKnowledgeRepo([doc]),
+        config=SearchPapersConfig(default_kb_ids=("kb_papers",), enable_rerank=False),
+    )
+    # 越界 ID 列表约 47 KiB，本身未超限，但加上正文就超过 50 KiB。
+    excluded = [f"outside-{idx:04d}" for idx in range(3000)]
+    result = asyncio.run(runtime.execute(query="test", paper_ids=["p", *excluded]))
+    output = result.serialize()
+    assert result.ok and output == result.data and src.content in output
+    assert list(result.meta["citations"]) == ["c1"]
+    assert result.meta["diagnostics"]["out_of_scope_paper_ids"] == excluded
+    assert "Excluded paper_ids" in output and excluded[-1] not in output and "Output truncated" in output
+
+
+def test_oversize_scope_notice_does_not_hide_figure_or_no_citation_message():
+    runtime = SearchPapersRuntime(search_service=_FakeSearchService([]))
+    src = SearchResult(id="faq", knowledge_id="p", knowledge_base_id="kb", chunk_type="faq", content="FAQ")
+    output, meta, bindings = runtime._format_evidence_bundle(
+        [src], extracted_images=[_figure()], notices=["Excluded paper_ids " + "x" * DEFAULT_TOOL_MAX_BYTES],
+        diagnostics=RerankDiagnostics(outcome=RerankOutcome.THRESHOLD_DEGRADED, top_score=.1),
+    )
+    assert "Excluded paper_ids" in output and "Relevance degraded" in output and "Output truncated" in output
+    assert "Figure 1 corresponds to 未核实来源" in output and "No citable passage" in output
+    assert not meta and not bindings[0].handles and len(output.encode()) <= DEFAULT_TOOL_MAX_BYTES
+
+
+def test_truncated_multimodal_source_does_not_leave_an_image_handle():
+    async def run():
+        url = "https://img.local/figure.png"
+        src = ImageSearchResult(
+            id="t", knowledge_id="p", knowledge_base_id="kb_papers", chunk_type="text",
+            content="Too long " + "文" * 18000, image_info=json.dumps([{"url": url}]),
+            matched_images=(MatchedImage(chunk_id="t", knowledge_base_id="kb_papers", url=url),),
+        )
+        runtime = SearchPapersRuntime(search_service=_FakeSearchService([src]),
+                                      config=SearchPapersConfig(default_kb_ids=("kb_papers",), enable_rerank=False))
+        result = await runtime.execute(query="figure")
+        output, image = result.serialize()
+        assert "Output truncated" in output["text"] and "[c1]" not in output["text"]
+        assert image["type"] == "image" and "[c1]" not in image["label"]
+        assert result.meta["citations"] == {}
+        assert not result.meta["images"][0]["handles"] and not result.meta["images"][0]["verified"]
+
+    asyncio.run(run())
 
 
 def test_merged_single_citable_source_strictly_matches_handle_body():

@@ -60,7 +60,7 @@ flowchart TB
 
 - **选库优先级**：`显式工具参数 kb_ids > 本轮阅读器 ReaderContext.default_kb_ids > 运行时默认库 default_kb_ids`。
 - **严格交集防越库**：同时指定 `kb_ids` 与 `paper_ids` 时，先通过知识仓储校验文献归属并严格取交集，越界 ID 记入诊断 `out_of_scope_paper_ids`；交集为空时直接在工具层短路返回 `ok=True, hit_count=0, filter_status="no_matches"`，不触发向量化或 ES 请求。
-- **标签与年份 Fail-Closed**：`tags` 与 `year_range` 在库内完全缺少对应元数据能力时返回 `ok=False` 与 `filter_status="unsupported"`（列出 `unsupported_filters`），不静默降级为无过滤宽搜；存在元数据但无匹配文献时返回 `filter_status="no_matches"`。年份筛选前置至重排、合并与 Top-K 之前执行，避免高分旧年份候选挤掉目标年份文献。
+- **标签与年份 Fail-Closed**：`tags` 与 `year_range` 在库内完全缺少对应元数据能力时返回 `ok=False` 与 `filter_status="unsupported"`（列出 `unsupported_filters`），不静默降级为无过滤宽搜；存在元数据但无匹配文献时返回 `filter_status="no_matches"`。年份筛选前置至重排、合并与 Top-K 之前执行，避免高分旧年份候选挤掉目标年份文献；当 `use_web=true` 且指定 `year_range` 时，网页结果严格按自身发布时间字段过滤，缺年份网页直接排除。
 
 ---
 
@@ -87,10 +87,12 @@ flowchart TB
    - `SearchPapersArgs`（Pydantic `extra="forbid"`）生成严格参数 Schema；`search_papers` 在 [`permissions.py`](../src/shed_agent/permissions.py) 中归属 `READONLY_TOOLS`，在只读与审查模式下自动免批放行。
    - 复用 `context_images()` 抽取最多 3 张命中图表原图，以多模态块 `{"type": "image", ...}`（附带来源标签 `label`）随文本证据返回；OpenAI Chat Completions 适配器（[`src/shed_llm/providers/openai.py`](../src/shed_llm/providers/openai.py)）在连续并行 `tool` 批次结束后自动追加携带图表的临时 `user` 视图消息，同时在 `Session` 持久化中保留原始多模态 `tool` 消息。
    - 配合 [`src/shed_core/context.py`](../src/shed_core/context.py) 的多模态免费压缩层，模型首次看到图表前严格保护未阅图像块不被提前卸载或被摘要切点截断；成为历史后超预算文本与图片自动落盘外存并替换为紧凑预览，且展示用引文元数据不计入上下文预算。
-2. **侧信道引文登记与流式校验渲染（[`src/shed_agent/citations.py`](../src/shed_agent/citations.py)）**：
-   - 通过 `ToolResult.meta["citations"]` 与 `ToolResultHook` 侧信道将完整文献 ID、分块 ID 与 `SourceLocator` 登记至 `CitationRegistry`，避免冗长元数据占用模型提示词预算。
-   - 会话级单调递增句柄计数器与过期集（`_expired_handles`）彻底防止跨轮或会话恢复后 `[cN]` 撞号错绑；`sync_from_messages()` 在恢复历史会话时自动避让已使用的旧句柄。
-   - `StreamingCitationRenderer` 以局部空白结算状态机实时将流式分片中的有效 `[cN]` 渲染为按首次出现顺序排列的 `[1]`、`[2]`，剥离未登记、过期或未验证句柄，保证流式输出与终态 `validate_and_render()` 逐字节一致，并在渲染后回写 `Session` 持久化 `metadata["citations"]`。
+2. **侧信道引文登记、证据预算与流式校验渲染（[`src/shed_agent/citations.py`](../src/shed_agent/citations.py)、[`src/shed_agent/tools/search_papers.py`](../src/shed_agent/tools/search_papers.py)）**：
+   - **原文与辅助材料严格分流**：单块与合并结果中的每个原始子块均执行一致准入核验——仅当 `knowledge_base_id`、`knowledge_id`、`chunk_id` 与正文完整且来源为原始正文（含作者自撰摘要与图注）时允许分配引文句柄；派生问题命中正文时回查原始正文块；新生成的文献摘要保留文献归属与幂等键且不再绑定正文首段 `parent_chunk_id`；生成摘要、OCR、模型图注、网页结果、FAQ、表列等非原文内容按类型归入独立**辅助材料区（Auxiliary context）**并去重，不发放 `[cN]` 句柄；仅有辅助材料而无可引用原文时显式提示主 Agent 换词补搜。
+   - **附图无歧义归属**：附带原图须具备一致的知识库归属并核对 `image_info` 或正文图片地址；仅按图片地址回溯时，在截断前的全候选集中须恰好唯一匹配单个合格正文块，多块引用同图或原图加载失败时绝不伪造附图引用。
+   - **先排版预算、后登记引文**：沿用 `shed_core` 的 `50 KiB`（UTF-8 字节）与 `2000` 行工具输出上限，单条范围提示限长 256 字符（完整越界 ID 保留在 `meta.diagnostics.out_of_scope_paper_ids`）；预先为图片映射行、告警与截断说明保留空间，正文按完整子块原子装入、剩余预算装入辅助区；`CitationRegistry.reserve_handle()` 仅推进单调计数器而不登记，只有最终成功保留在序列化输出中的原文与附图才写入 `ToolResult.meta["citations"]` 并经 `ToolResultHook` 正式登记。
+   - **会话级防撞号与严格 `verified` 契约**：`CitationEntry.verified` 默认 `False`，反序列化仅接受显式布尔真 `is True`；`CitationRegistry` 维护单调递增计数器、`_previous_turn_max` 与过期集 `_expired_handles`，拒绝绑定过期或未验证句柄，并在恢复会话时通过 `sync_from_messages()` 避让历史句柄。
+   - **逐字节一致的流式与终态渲染**：`StreamingCitationRenderer` 以局部空白结算状态机实时将本轮活跃且 `verified is True` 的 `[cN]` 渲染为按首次出现顺序排列的 `[1]`、`[2]`，剥离非法句柄，保证流式输出与终态 `validate_and_render()` 逐字节一致，并同步回写 `Session` 持久化 `metadata["citations"]`。
 3. **阅读器作用域与排队快照隔离（[`src/shed_agent/paper_reference.py`](../src/shed_agent/paper_reference.py)）**：
    - `PaperScopeHook`（`UserInputHook`）解析用户输入中的 `@论文名`、`#专题`（跳过邮箱与源码文件路径）并结合 `ReaderContext`（聚焦论文、当前页码、划词文本与阅读器默认库）注入紧凑的 `<reader_scope>` 上下文块。
    - 结合 `ShedAgent` 的轮次快照锁定（`_pinned_reader_context`）与 `MessageQueue` 的作用域分批出队，确保排队追问或 `steer` 消息不会篡改在途检索的阅读器范围。

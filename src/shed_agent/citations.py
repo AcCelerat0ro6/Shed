@@ -78,7 +78,7 @@ class CitationEntry:
     text: str = ""
     source_locators: tuple[dict[str, Any], ...] = ()
     score: float = 0.0
-    verified: bool = True
+    verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """转换为可放入 `ToolResult.meta` 与前端事件推送的纯字典。"""
@@ -119,7 +119,7 @@ class CitationEntry:
             text=str(data.get("text", "")),
             source_locators=locators,
             score=float(data.get("score", 0.0) or 0.0),
-            verified=bool(data.get("verified", True)),
+            verified=data.get("verified") is True,
         )
 
     @classmethod
@@ -128,7 +128,7 @@ class CitationEntry:
         handle: str,
         source: SearchResult,
         *,
-        verified: bool = True,
+        verified: bool = False,
     ) -> CitationEntry:
         """直接复用已有 `SearchResult` / `CitationSource` 构造引文条目。"""
         primary = source.primary_source
@@ -226,7 +226,7 @@ class StreamingCitationRenderer:
             if self._strip_invalid:
                 return "", True
             return raw_token, False
-        if not entry.verified:
+        if entry.verified is not True:
             if handle not in self._invalid_seen:
                 self._invalid_seen.add(handle)
                 self._invalid.append(handle)
@@ -343,7 +343,7 @@ class CitationRegistry:
     ) -> None:
         self._lock = threading.Lock()
         self._counter = 0
-        self._turn = 0
+        self._previous_turn_max = 0
         self._expired_handles: set[str] = set()
         self._chunk_to_handle: dict[tuple[str, str, str], str] = {}
         self._entries: dict[str, CitationEntry] = {}
@@ -353,10 +353,10 @@ class CitationRegistry:
         """开启新回合：使上一轮句柄失效进入过期集，但不回退计数器以防跨轮复用错绑。"""
         with self._lock:
             self._expired_handles.update(self._entries.keys())
-            self._expired_handles.update(self._chunk_to_handle.values())
+            # 尚未登记的预留号也不能通过迟到的工具结果跨轮生效。
+            self._previous_turn_max = self._counter
             self._chunk_to_handle.clear()
             self._entries.clear()
-            self._turn += 1
 
     def reset(self) -> None:
         """`begin_turn()` 的兼容别名：清理本轮活跃引文并保持跨轮句柄单调不复用。"""
@@ -366,7 +366,7 @@ class CitationRegistry:
         """仅在创建全新独立会话时清空全部历史计数器与过期集。"""
         with self._lock:
             self._counter = 0
-            self._turn = 0
+            self._previous_turn_max = 0
             self._expired_handles.clear()
             self._chunk_to_handle.clear()
             self._entries.clear()
@@ -417,16 +417,13 @@ class CitationRegistry:
                 self._expired_handles.update(historical - set(self._entries.keys()))
 
     def reserve_handle(self, source: SearchResult) -> str:
-        """为分块预分配全局单调短句柄（如 `c1`, `c2`, 下一轮从 `c3` 起），同回合内同分块复用同一句柄。"""
+        """仅复用本轮已登记的句柄。其余预留只推进计数器，截断或取消时自然作废。"""
         chunk_key = (source.knowledge_base_id, source.knowledge_id, source.id)
         with self._lock:
             if source.id and chunk_key in self._chunk_to_handle:
                 return self._chunk_to_handle[chunk_key]
             self._counter += 1
-            handle = f"c{self._counter}"
-            if source.id:
-                self._chunk_to_handle[chunk_key] = handle
-            return handle
+            return f"c{self._counter}"
 
     def register_entries(
         self,
@@ -441,7 +438,8 @@ class CitationRegistry:
             for entry in items:
                 if not entry.handle:
                     continue
-                if entry.handle in self._expired_handles:
+                number = int(entry.handle[1:]) if entry.handle.startswith("c") and entry.handle[1:].isdecimal() else None
+                if entry.handle in self._expired_handles or (number is not None and number <= self._previous_turn_max):
                     logger.warning(
                         "CitationRegistry refused to bind expired handle %s to chunk %s",
                         entry.handle,
@@ -449,11 +447,11 @@ class CitationRegistry:
                     )
                     continue
                 self._entries[entry.handle] = entry
-                if entry.chunk_id:
+                if entry.chunk_id and entry.verified is True:
                     chunk_key = (entry.knowledge_base_id, entry.knowledge_id, entry.chunk_id)
                     self._chunk_to_handle.setdefault(chunk_key, entry.handle)
-                if entry.handle.startswith("c") and entry.handle[1:].isdigit():
-                    self._counter = max(self._counter, int(entry.handle[1:]))
+                if number is not None:
+                    self._counter = max(self._counter, number)
                 registered.append(entry)
         result = tuple(registered)
         if result and self._on_citations is not None:

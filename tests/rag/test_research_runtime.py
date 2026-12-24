@@ -146,6 +146,25 @@ async def test_real_assembly_uses_one_repository_and_one_rerank():
 
 
 @pytest.mark.anyio
+async def test_legacy_summary_hit_is_a_search_clue_without_a_citation():
+    class LegacySummary(Storage):
+        async def fetch(self, sql, ids):
+            rows = await super().fetch(sql, ids)
+            if "FROM chunks" in sql:
+                for row in rows:
+                    row.update(chunk_type="summary", parent_chunk_id="first", end_at=0, source_locators=None)
+            return rows
+
+    store = LegacySummary()
+    async with store.open() as container:
+        runtime = build_search_papers_runtime(container, config=SearchPapersConfig(default_kb_ids=("lib",)))
+        result = await runtime.execute(query="diagram")
+        assert result.ok and result.meta["diagnostics"]["hit_count"] == 1
+        assert result.meta["citations"] == {} and "[c1]" not in result.serialize()
+        assert "No citable passage" in result.data and store.text in result.data
+
+
+@pytest.mark.anyio
 async def test_read_only_failure_retry_concurrent_first_use_and_paper_only():
     store = Storage()
     backend = ResearchBackend(open_container=store.open)

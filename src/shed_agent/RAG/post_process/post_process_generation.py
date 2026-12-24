@@ -115,11 +115,12 @@ class GenerationService:
 
         chunk = None
         if kb.vector_enabled or kb.keyword_enabled:
+            # 保留既有幂等键。摘要属于整篇文献，第一段并非它的父块。
             chunk = StoredChunk(
                 id=str(uuid5(NAMESPACE_URL, f"shed:summary:{knowledge.id}:{payload.attempt}:{texts[0].id}")),
                 knowledge_id=knowledge.id, knowledge_base_id=kb.id, chunk_index=texts[-1].chunk_index + 1,
                 content=build_summary_chunk_content(summary, profile), chunk_type="summary",
-                start_at=0, end_at=0, parent_chunk_id=texts[0].id,
+                start_at=0, end_at=0,
             )
         if not await self.repo.save_summary(payload, knowledge, texts, summary, profile, chunk):
             await self.repo.set_summary_status(payload, "failed")

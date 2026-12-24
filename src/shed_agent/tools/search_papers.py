@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import html
 import importlib
 import inspect
 import json
@@ -33,7 +35,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from shed_core.tools import Tool, ToolResult
-from shed_core.tools.core import truncate_tool_output
+from shed_core.tools.core import DEFAULT_TOOL_MAX_BYTES, DEFAULT_TOOL_MAX_LINES
 
 from shed_agent.citations import CitationEntry, CitationRegistry
 from shed_agent.research_runtime import ResearchBackend, ResearchError
@@ -58,16 +60,21 @@ from shed_agent.RAG.chat_pipeline import (
 from shed_agent.RAG.chat_pipeline.rerank import ChunkImageReader, RerankKnowledgeBaseService
 from shed_agent.RAG.chat_pipeline.search import TargetSearchService, embedding_anchor
 from shed_agent.RAG.chat_pipeline.web_search import WebSearchService
+from shed_agent.RAG.ingest.inline_images import without_code_literals
+from shed_agent.RAG.ingest.markdown_image_scanner import (
+    HTML_IMAGE_SRC,
+    scan_markdown_image_targets,
+    split_markdown_image_target,
+)
 from shed_agent.RAG.retrieval.hybrid_search_service import HybridSearchService
 from shed_agent.RAG.retrieval.image_evidence import (
     MAX_CONTEXT_IMAGES,
     VISION_IMAGE_LIMITS,
     capture_image_evidence,
-    enrich_content_with_image_info_for_chat,
     image_infos,
     is_image_evidence,
 )
-from shed_agent.RAG.retrieval.imageprep import prepare_image
+from shed_agent.RAG.retrieval.imageprep import PreparedImage, prepare_image
 from shed_agent.RAG.retrieval.image_rerank import ImageLoader
 from shed_agent.RAG.retrieval.knowledge_image_reader import KnowledgeImageReader
 from shed_agent.RAG.retrieval.knowledgebase_search import KnowledgeBaseRepository
@@ -104,6 +111,7 @@ from shed_agent.RAG.type.rerank import (
 logger = logging.getLogger(__name__)
 
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+_MAX_NOTICE_CHARS = 256
 _DEGRADED_RERANK_OUTCOMES = frozenset(
     {
         RerankOutcome.THRESHOLD_DEGRADED,
@@ -215,7 +223,7 @@ def _parse_json_mapping(raw: Any) -> Mapping[str, Any]:
 
 
 def _extract_year_from_mapping(data: Mapping[str, Any]) -> int | None:
-    for key in ("year", "publication_year", "pub_year", "published_year", "published", "date"):
+    for key in ("year", "publication_year", "pub_year", "published_year", "published", "published_at", "date"):
         val = data.get(key)
         if val is None:
             continue
@@ -275,7 +283,7 @@ def _format_locator_brief(locators: SourceLocators | None) -> str:
 class _ExtractedContextImage:
     """保留原始图块身份（`chunk_id` / `url` / 所在结果行号）的已提取上下文图片。"""
 
-    data_uri: str
+    image: PreparedImage
     row_index: int
     chunk_id: str
     knowledge_base_id: str
@@ -288,6 +296,82 @@ class _FormattedImageBinding:
 
     label: str
     handles: tuple[str, ...] = ()
+
+
+class _EvidenceText:
+    """按完整块使用工具的字节和行数预算，预留截断提示本身的空间。"""
+
+    _NOTICE = "[Output truncated: oversized passages or notes omitted.]"
+
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+        self.bytes_left = DEFAULT_TOOL_MAX_BYTES - len(self._NOTICE.encode("utf-8"))
+        self.lines_left = DEFAULT_TOOL_MAX_LINES - len(self._NOTICE.splitlines())
+        self.truncated = False
+
+    @staticmethod
+    def cost(block: str) -> tuple[int, int]:
+        part = block + "\n\n"
+        return len(part.encode("utf-8", errors="replace")), len(part.splitlines())
+
+    def fits(self, block: str) -> bool:
+        size, lines = self.cost(block)
+        return size <= self.bytes_left and lines <= self.lines_left
+
+    def append(self, block: str, *, reserve: str = "") -> bool:
+        size, lines = self.cost(block)
+        extra_size, extra_lines = self.cost(reserve) if reserve else (0, 0)
+        if size + extra_size > self.bytes_left or lines + extra_lines > self.lines_left:
+            self.truncated = True
+            return False
+        self.parts.append(block + "\n\n")
+        self.bytes_left -= size
+        self.lines_left -= lines
+        return True
+
+    def render(self) -> str:
+        body = "".join(self.parts)
+        return body + self._NOTICE if self.truncated else body.removesuffix("\n\n")
+
+
+def _is_original_source(src: SearchResult, row: SearchResult, *, image_attached: bool) -> bool:
+    """仅判断当前工具能否提供原文或原图，不对回答的语义作判断。"""
+    if (src.content_rewritten or not src.id.strip() or not src.knowledge_id.strip()
+            or not src.knowledge_base_id.strip() or src.knowledge_id != row.knowledge_id
+            or src.knowledge_base_id != row.knowledge_base_id):
+        return False
+    primary = src.primary_source
+    if primary is not None and (
+        (src.knowledge_base_id, src.knowledge_id, src.id, src.chunk_type, src.content)
+        != (primary.knowledge_base_id, primary.knowledge_id, primary.chunk_id, primary.chunk_type, primary.text)
+    ):
+        return False
+    if src.chunk_type == "image_vector":
+        return image_attached
+    # 兼容旧检索适配器未标类型的纯文本。显式标注的生成块均不能作为原文。
+    return src.chunk_type in ("text", "") and bool(src.content.strip())
+
+
+def _hint(kind: str, text: str) -> str:
+    """图片元数据与相应的识别子块使用相同标签，便于去重。"""
+    label = {"image_caption": "**Image caption:**", "image_ocr": "**Image text (OCR):**"}
+    return f"{label.get(kind, (kind or 'unverified') + ':')} {text.strip()}"
+
+
+def _image_notes(raw: str) -> list[str]:
+    """OCR 与生成图注只放在独立的辅助信息区。"""
+    if not raw:
+        return []
+    try:
+        infos = image_infos(raw)
+    except ValueError:
+        return []
+    return [
+        _hint(kind, text)
+        for info in infos
+        for kind, text in (("image_caption", info.caption), ("image_ocr", info.ocr_text))
+        if text.strip()
+    ]
 
 
 async def _extract_context_images(
@@ -323,7 +407,7 @@ async def _extract_context_images(
                 continue
             extracted.append(
                 _ExtractedContextImage(
-                    data_uri=prepared.data_uri(),
+                    image=prepared,
                     row_index=row_idx,
                     chunk_id=ref.chunk_id,
                     knowledge_base_id=ref.knowledge_base_id,
@@ -351,18 +435,91 @@ def _extract_image_urls_from_info(raw_image_info: str) -> tuple[str, ...]:
     return tuple(urls)
 
 
-def _data_uri_to_image_block(data_uri: str, *, label: str = "") -> dict[str, str] | None:
-    """将 `context_images()` 返回的 `data:<mime>;base64,<data>` 转为 Shed 原生多模态图片块。"""
-    if not data_uri.startswith("data:") or ";base64," not in data_uri:
+_SourceKey = tuple[str, str, str]
+
+
+def _source_key(src: SearchResult) -> _SourceKey:
+    return src.knowledge_base_id, src.knowledge_id, src.id
+
+
+def _contains_image(content: str, url: str) -> bool:
+    """复用入库时的图片语法，排除代码示例、普通超链接和纯文本 URL。"""
+    visible = without_code_literals(content)
+    if any(html.unescape(m["src"].strip()) == url for m in HTML_IMAGE_SRC.finditer(visible)):
+        return True
+    for _, start, end in scan_markdown_image_targets(visible):
+        if split_markdown_image_target(content[start:end], {url}) is not None:
+            return True
+    return False
+
+
+def _figure_source(row: SearchResult, img: _ExtractedContextImage) -> _SourceKey | None:
+    """截断前先核对图片地址，再优先匹配原图 ID，或回退到唯一引用该图的正文。"""
+    if not img.url.strip() or not img.knowledge_base_id.strip() or img.knowledge_base_id != row.knowledge_base_id:
         return None
-    header, encoded = data_uri.split(";base64,", 1)
-    mime_type = header[len("data:") :].strip().lower() or "image/png"
-    if not encoded:
-        return None
-    block = {"type": "image", "data": encoded, "mime_type": mime_type}
-    if label:
-        block["label"] = label
-    return block
+    matches: set[_SourceKey] = set()
+    for src in row.citable_sources:
+        direct = src.id == img.chunk_id
+        in_info = img.url in _extract_image_urls_from_info(src.image_info)
+        if not _is_original_source(src, row, image_attached=direct and in_info):
+            continue
+        if not in_info and not _contains_image(src.content, img.url):
+            continue
+        if direct:
+            return _source_key(src)
+        matches.add(_source_key(src))
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def _retrieval_notes(
+    notices: Sequence[str], diagnostics: RerankDiagnostics | None, truncated_before: int | None, count: int,
+) -> list[str]:
+    notes = list(notices)
+    if diagnostics is not None:
+        if diagnostics.outcome in _DEGRADED_RERANK_OUTCOMES:
+            notes.append(
+                f"Relevance degraded ({diagnostics.outcome.value}, top_score={diagnostics.top_score:.3f}); "
+                "if evidence is weak or incomplete, run at most 1-2 refined follow-up searches with alternative "
+                "terms or check the library catalogue."
+            )
+        elif diagnostics.outcome in (RerankOutcome.MODEL_UNAVAILABLE, RerankOutcome.MODEL_ERROR):
+            notes.append(
+                f"Reranker unavailable ({diagnostics.outcome.value}); results are in hybrid retrieval order."
+            )
+    if truncated_before is not None and truncated_before > count:
+        notes.append(f"Showing top {count} of {truncated_before} merged candidates.")
+    return notes
+
+
+def _required_sections(
+    figures: Sequence[tuple[str, _SourceKey | None]],
+    handles: Mapping[_SourceKey, str],
+    notices: Sequence[str],
+    *,
+    has_hits: bool,
+) -> tuple[str, list[_FormattedImageBinding]]:
+    """同一份绑定同时生成必需的文本提示和图片标签。"""
+    parts: list[str] = []
+    if not has_hits:
+        parts.append(
+            "No matching passages were found in the selected paper library. "
+            "An empty search never proves absence; consider retrying once with broader/synonym English terms, "
+            "relaxing filters, or inspecting the paper catalogue."
+        )
+    elif not handles:
+        parts.append("No citable passage or figure was retained. Use any clues below only to refine the search.")
+
+    bindings: list[_FormattedImageBinding] = []
+    for idx, (title, key) in enumerate(figures, 1):
+        handle = handles.get(key) if key else None
+        tag = f"[{handle}]" if handle else "未核实来源"
+        parts.append(f"- Figure {idx} corresponds to {tag} ({title})")
+        bindings.append(_FormattedImageBinding(
+            label=f"检索图表，对应 {tag}（{title}）", handles=(handle,) if handle else (),
+        ))
+    if notices:
+        parts.append("Retrieval notices:\n" + "\n".join(f"- {note}" for note in notices))
+    return "\n\n".join(parts), bindings
 
 
 def _is_signal_cancelled(signal: Any | None) -> bool:
@@ -419,6 +576,7 @@ class SearchPapersRuntime:
         self.tag_resolver = tag_resolver
         self.tracer = tracer or LogTracer()
         self.image_reader = self._resolve_image_reader(image_reader, search_service, kb_repo)
+        self._search_plugin: PluginSearch | None = None
 
         if event_manager is not None:
             self.event_manager = event_manager
@@ -472,6 +630,7 @@ class SearchPapersRuntime:
             web_search_service=web_search_service,
             tracer=self.tracer,
         )
+        self._search_plugin = search_plugin
         search_parallel = PluginSearchParallel(
             search_plugin=search_plugin,
             knowledge_base_service=search_service,
@@ -751,28 +910,6 @@ class SearchPapersRuntime:
             top_k=self.config.rerank_top_k,
         )
 
-    def _allocate_citation(
-        self,
-        source: SearchResult,
-        local_handles: dict[tuple[str, str, str], str],
-        local_counter: list[int],
-        *,
-        verified: bool,
-    ) -> CitationEntry:
-        """分配短句柄 `[cN]`：存在共享 `CitationRegistry` 时跨并行与跨回合全局单调唯一。"""
-        if self.citation_registry is not None:
-            handle = self.citation_registry.reserve_handle(source)
-        else:
-            key = (source.knowledge_base_id, source.knowledge_id, source.id)
-            if source.id and key in local_handles:
-                handle = local_handles[key]
-            else:
-                local_counter[0] += 1
-                handle = f"c{local_counter[0]}"
-                if source.id:
-                    local_handles[key] = handle
-        return CitationEntry.from_search_result(handle, source, verified=verified)
-
     def _format_evidence_and_citations(
         self,
         results: Sequence[SearchResult],
@@ -804,181 +941,93 @@ class SearchPapersRuntime:
         diagnostics: RerankDiagnostics | None = None,
         truncated_before: int | None = None,
     ) -> tuple[str, dict[str, dict[str, Any]], list[_FormattedImageBinding]]:
-        """将合并后证据格式化为低 Token 文本（仅含 `[cN]`）并组装侧信道 `citations` 与结构化附图绑定。
-
-        严格对齐规则：
-        - 每个 `[cN]` 块下只展示对应 `citable_source` 自身核实过的原文 `src.content` 与定位，
-          绝不把未覆盖的父块/邻近块外溢文字混进 `[cN]` 块；
-        - 同一合并结果包含多张图时，严格按每张图自身的原始 `chunk_id`（次之按唯一子块 `image_info` URL）
-          绑定到对应的单个引文句柄，直接传递结构化 `handles`，绝不从展示标签文本反向解析句柄；
-        - 当重写结果无法回溯出任何已核实子块时，标注为 `[Unverified Context — do not cite]`，
-          不暴露可引用句柄，杜绝未核实条目被错误编号。
-        """
+        """以单个原始子块为预算单位。预留句柄只用于排版，完整保留的材料才生成引文。"""
+        output = _EvidenceText()
+        registry = self.citation_registry or CitationRegistry()
+        emitted: dict[_SourceKey, str] = {}
         citations_meta: dict[str, dict[str, Any]] = {}
-        local_handles: dict[tuple[str, str, str], str] = {}
-        local_counter = [0]
-        row_handles: list[list[str]] = []
-        row_chunk_handle: dict[tuple[int, str, str], str] = {}
-        row_chunk_id_handle: dict[tuple[int, str], str] = {}
-        row_url_handles: dict[tuple[int, str, str], list[str]] = {}
-        row_url_only_handles: dict[tuple[int, str], list[str]] = {}
-        blocks: list[str] = []
+        notes: list[str] = []
 
-        for row_idx, row in enumerate(results):
-            citable = row.citable_sources
-            handles_for_row: list[str] = []
+        # 先确定归属，绑定时只查本次成功输出的句柄。兼容的行号参数无法证明单张图片的来源。
+        positions = [img.row_index for img in extracted_images] if extracted_images else image_positions
+        figures: list[tuple[str, _SourceKey | None]] = []
+        figure_by_source: dict[_SourceKey, int] = {}
+        for idx, pos in enumerate(positions):
+            row = results[pos] if 0 <= pos < len(results) else None
+            key = _figure_source(row, extracted_images[idx]) if row is not None and extracted_images else None
+            figures.append((row.knowledge_title if row and row.knowledge_title else "Untitled", key))
+            if key is not None:
+                # 同一原图只随工具返回一次，所有重叠窗口共享已核实的归属。
+                figure_by_source.setdefault(key, idx + 1)
 
-            if citable:
-                entries: list[CitationEntry] = []
-                for src in citable:
-                    entry = self._allocate_citation(src, local_handles, local_counter, verified=True)
-                    citations_meta[entry.handle] = entry.to_dict()
-                    handles_for_row.append(entry.handle)
-                    entries.append(entry)
-                    if src.id:
-                        row_chunk_handle.setdefault((row_idx, src.knowledge_base_id, src.id), entry.handle)
-                        row_chunk_id_handle.setdefault((row_idx, src.id), entry.handle)
-                    for img_url in _extract_image_urls_from_info(src.image_info):
-                        bucket = row_url_handles.setdefault((row_idx, src.knowledge_base_id, img_url), [])
-                        if entry.handle not in bucket:
-                            bucket.append(entry.handle)
-                        bucket_any = row_url_only_handles.setdefault((row_idx, img_url), [])
-                        if entry.handle not in bucket_any:
-                            bucket_any.append(entry.handle)
+        diagnostics_text = _retrieval_notes(notices, diagnostics, truncated_before, len(results))
+        for idx, note in enumerate(diagnostics_text):
+            if len(note) > _MAX_NOTICE_CHARS:
+                diagnostics_text[idx] = note[:_MAX_NOTICE_CHARS - 3] + "..."
+                output.truncated = True
+        required, bindings = _required_sections(figures, emitted, diagnostics_text, has_hits=bool(results))
+        if not output.fits(required):
+            # 过长的论文标题或范围列表不能挤掉整条诊断与图片归属。
+            output.truncated = True
+            figures = [(" ".join(title.split())[:80], key) for title, key in figures]
+            diagnostics_text = [" ".join(note.split()) for note in diagnostics_text]
+            required, bindings = _required_sections(figures, emitted, diagnostics_text, has_hits=bool(results))
 
-                if len(entries) == 1:
-                    src = citable[0]
-                    entry = entries[0]
-                    loc_str = _format_locator_brief(src.source_locators)
-                    header = self._format_chunk_header(
-                        entry.handle,
-                        src,
-                        loc_str,
-                        title_override=row.knowledge_title or src.knowledge_title,
-                        score_override=row.score,
-                    )
-                    # 严格使用该句柄对应子块自身正文，避免未覆盖的合并父块文字落入 [c1] 作用域
-                    src_img_info = src.image_info or (row.image_info if not row.content_rewritten else "")
-                    body = enrich_content_with_image_info_for_chat(src.content, src_img_info).strip()
-                    blocks.append(f"{header}\n{body}")
+        for row in results:
+            title = row.knowledge_title or "Untitled"
+            sources = row.citable_sources
+            hints = _image_notes(row.image_info)
+            if not sources and row.content.strip():
+                hints.append(_hint(row.chunk_type, row.content))
+            for src in sources:
+                key = _source_key(src)
+                if key in emitted:
+                    continue
+                if src.image_info != row.image_info:
+                    hints.extend(_image_notes(src.image_info))
+                figure = figure_by_source.get(key)
+                verified = _is_original_source(src, row, image_attached=figure is not None)
+                if not verified:
+                    if src.content.strip():
+                        hints.append(_hint(src.chunk_type, src.content))
+                    continue
+                # 检索可能把 OCR 补进弱页定位的 quote。引用使用补全前的原始定位。
+                if src.primary_source is not None:
+                    src = replace(src, source_locators=src.primary_source.source_locators)
+                if src.chunk_type == "image_vector":
+                    # 向量子块的 content 来自识别文字。此句柄只指向随工具返回的原图。
+                    src = replace(src, content="")
+                    body = f"Attached figure {figure}"
                 else:
-                    paper_header = f"Paper: {row.knowledge_title or 'Untitled'} | score={row.score:.3f}"
-                    sub_lines = [paper_header]
-                    for src, entry in zip(citable, entries, strict=True):
-                        loc_str = _format_locator_brief(src.source_locators)
-                        sub_head = self._format_chunk_header(entry.handle, src, loc_str, include_title=False)
-                        sub_body = enrich_content_with_image_info_for_chat(src.content, src.image_info).strip()
-                        sub_lines.append(f"{sub_head}\n{sub_body}")
-                    blocks.append("\n\n".join(sub_lines))
-            else:
-                # 重写正文未能核实出原始子块：仅作为不可引用参考背景展示，不分配可引用句柄
-                loc_str = _format_locator_brief(row.source_locators)
-                parts = ["[Unverified Context — do not cite]", row.knowledge_title or "Untitled"]
-                if loc_str:
-                    parts.append(loc_str)
-                parts.append(f"score={row.score:.3f}")
-                body = enrich_content_with_image_info_for_chat(row.content, row.image_info).strip()
-                blocks.append(f"{' | '.join(parts)}\n{body}")
-
-            row_handles.append(handles_for_row)
-
-        sections: list[str] = []
-        if blocks:
-            sections.append(f"Retrieved {len(blocks)} evidence passage(s):\n\n" + "\n\n---\n\n".join(blocks))
-        else:
-            sections.append(
-                "No matching passages were found in the selected paper library. "
-                "An empty search never proves absence; consider retrying once with broader/synonym English terms, "
-                "relaxing filters, or inspecting the paper catalogue."
-            )
-
-        # 建立多模态附图与引文句柄的严格核实映射：
-        # 仅当能通过原始 chunk_id 或唯一子块 image_info URL 核实来源时才分配句柄，
-        # 结构化 handles 与展示 label 彻底解耦，防止论文标题含 `[c1]` 污染验证状态。
-        image_bindings: list[_FormattedImageBinding] = []
-        if extracted_images:
-            fig_lines: list[str] = []
-            for fig_idx, img in enumerate(extracted_images, start=1):
-                pos = img.row_index
-                if 0 <= pos < len(results):
-                    matched_handles: list[str] = []
-                    if img.chunk_id:
-                        direct = (
-                            row_chunk_handle.get((pos, img.knowledge_base_id, img.chunk_id))
-                            if img.knowledge_base_id
-                            else row_chunk_id_handle.get((pos, img.chunk_id))
-                        )
-                        if not direct and img.knowledge_base_id:
-                            direct = row_chunk_id_handle.get((pos, img.chunk_id))
-                        if direct:
-                            matched_handles = [direct]
-                    if not matched_handles and img.url:
-                        url_hits = (
-                            row_url_handles.get((pos, img.knowledge_base_id, img.url))
-                            if img.knowledge_base_id
-                            else row_url_only_handles.get((pos, img.url))
-                        )
-                        if not url_hits and not img.knowledge_base_id:
-                            url_hits = row_url_only_handles.get((pos, img.url))
-                        if url_hits and len(url_hits) == 1:
-                            matched_handles = [url_hits[0]]
-
-                    handles_tag = (
-                        ", ".join(f"[{h}]" for h in matched_handles)
-                        if matched_handles
-                        else "未核实来源"
-                    )
-                    title = results[pos].knowledge_title or "Untitled"
-                    fig_lines.append(f"- Figure {fig_idx} corresponds to {handles_tag} ({title})")
-                    image_bindings.append(
-                        _FormattedImageBinding(
-                            label=f"检索图表，对应 {handles_tag}（{title}）",
-                            handles=tuple(matched_handles),
-                        )
-                    )
-                else:
-                    image_bindings.append(_FormattedImageBinding(label=f"检索图表 {fig_idx}"))
-            if fig_lines:
-                sections.append("Attached figure images:\n" + "\n".join(fig_lines))
-        elif image_positions:
-            fig_lines = []
-            for fig_idx, pos in enumerate(image_positions, start=1):
-                if 0 <= pos < len(results):
-                    handles_for_pos = tuple(row_handles[pos])
-                    handles_tag = ", ".join(f"[{h}]" for h in handles_for_pos) if handles_for_pos else "未核实来源"
-                    title = results[pos].knowledge_title or "Untitled"
-                    fig_lines.append(f"- Figure {fig_idx} corresponds to {handles_tag} ({title})")
-                    image_bindings.append(
-                        _FormattedImageBinding(
-                            label=f"检索图表，对应 {handles_tag}（{title}）",
-                            handles=handles_for_pos,
-                        )
-                    )
-                else:
-                    image_bindings.append(_FormattedImageBinding(label=f"检索图表 {fig_idx}"))
-            if fig_lines:
-                sections.append("Attached figure images:\n" + "\n".join(fig_lines))
-
-        # Reflect 诊断提示：让主 Agent 自然判断是否需要换词补搜或提示局限
-        diag_notes = list(notices)
-        if diagnostics is not None:
-            if diagnostics.outcome in _DEGRADED_RERANK_OUTCOMES:
-                diag_notes.append(
-                    f"Relevance degraded ({diagnostics.outcome.value}, top_score={diagnostics.top_score:.3f}); "
-                    "if evidence is weak or incomplete, run at most 1-2 refined follow-up searches with alternative "
-                    "terms or check the library catalogue."
+                    body = src.content
+                handle = registry.reserve_handle(src)
+                header = self._format_chunk_header(
+                    handle, src, _format_locator_brief(src.source_locators),
+                    title_override=title, score_override=row.score,
                 )
-            elif diagnostics.outcome in (RerankOutcome.MODEL_UNAVAILABLE, RerankOutcome.MODEL_ERROR):
-                diag_notes.append(
-                    f"Reranker unavailable ({diagnostics.outcome.value}); results are in hybrid retrieval order."
-                )
-        if truncated_before is not None and truncated_before > len(results):
-            diag_notes.append(f"Showing top {len(results)} of {truncated_before} merged candidates.")
+                # 首条引文会移除无引文提示，图片归属也可能由未核实变为 [cN]。按实际文案试算。
+                trial_required, trial_bindings = required, bindings
+                if not emitted or figure is not None:
+                    trial_required, trial_bindings = _required_sections(
+                        figures, {**emitted, key: handle}, diagnostics_text, has_hits=True,
+                    )
+                if not output.append(f"{header}\n{body}", reserve=trial_required):
+                    continue
+                entry = CitationEntry.from_search_result(handle, src, verified=verified)
+                citations_meta[handle] = entry.to_dict()
+                emitted[key] = handle
+                required, bindings = trial_required, trial_bindings
 
-        if diag_notes:
-            sections.append("Retrieval notices:\n" + "\n".join(f"- {note}" for note in diag_notes))
+            if hints:
+                notes.append(f"[Unverified Context — do not cite] | {title}\n" + "\n".join(dict.fromkeys(hints)))
 
-        return "\n\n".join(sections), citations_meta, image_bindings
+        if required and not output.append(required):
+            # 仅在必要提示本身超限时触发，绝不返回文本中没有的图片句柄。
+            bindings = [_FormattedImageBinding(label="检索图表，未核实来源") for _ in figures]
+            output.append("No citable passage or figure was retained. Retrieval notices: output budget exceeded.")
+        for note in notes:
+            output.append(note)
+        return output.render(), citations_meta, bindings
 
     @staticmethod
     def _format_chunk_header(
@@ -1046,8 +1095,9 @@ class SearchPapersRuntime:
         effective_tags = unique_ids(tags)
 
         notices: list[str] = []
-        effective_use_web = bool(use_web and self.web_search_service is not None)
-        if use_web and self.web_search_service is None:
+        effective_use_web = bool(use_web and self.web_search_service is not None
+                                 and (self._search_plugin is None or self.config.web_search_provider_id.strip()))
+        if use_web and not effective_use_web:
             notices.append(
                 "Inline web search is not configured inside `search_papers`; returning local paper library results "
                 "only (use external web/arXiv MCP tools if online lookup is needed)."
@@ -1091,7 +1141,12 @@ class SearchPapersRuntime:
                 },
             )
 
-        if scope.filter_status == "no_matches":
+        # 仅年份筛选耗尽了本地候选时，仍可检索网页。显式文献和标签的空交集继续短路。
+        web_only = (
+            scope.filter_status == "no_matches" and scope.year_filtered_upfront and effective_use_web
+            and not effective_paper_ids and not effective_tags
+        )
+        if scope.filter_status == "no_matches" and not web_only:
             text, citations_meta, _ = self._format_evidence_and_citations((), notices=notices)
             return ToolResult(
                 ok=True,
@@ -1111,8 +1166,10 @@ class SearchPapersRuntime:
             )
 
         # 3. 复用 qa_resolution.build_search_targets 解析检索目标（并做 kb_ids 二次交集防护）
+        # 空 paper_ids 配合非空 kb_ids 会触发整库检索，网页独查时须同时清空本地库范围。
+        local_kb_ids = () if web_only else effective_kb_ids
         try:
-            targets = await self._resolve_targets(effective_kb_ids, scope.paper_ids)
+            targets = await self._resolve_targets(local_kb_ids, scope.paper_ids)
         except Exception as exc:
             return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
 
@@ -1150,7 +1207,7 @@ class SearchPapersRuntime:
             match_count=self.config.match_count,
             disable_keywords_match=self.config.disable_keywords_match,
             disable_vector_match=self.config.disable_vector_match,
-            knowledge_base_ids=effective_kb_ids or None,
+            knowledge_base_ids=local_kb_ids or None,
             knowledge_ids=scope.paper_ids or None,
             scope_tag_ids=effective_tags or None,
             skip_context_enrichment=True,
@@ -1188,6 +1245,7 @@ class SearchPapersRuntime:
         )
 
         stages = build_retrieval_pipeline(request, parallel=self.config.use_parallel_search)
+        prefiltered_ids = frozenset(scope.paper_ids) if scope.year_filtered_upfront else None
         year_filtered_after_recall = False
         for stage in stages:
             if _is_signal_cancelled(signal):
@@ -1198,8 +1256,21 @@ class SearchPapersRuntime:
                 continue
             if on_update is not None:
                 on_update({"stage": stage.value, "query": normalized_query})
+            is_recall = stage in (EventType.CHUNK_SEARCH_PARALLEL, EventType.CHUNK_SEARCH)
             try:
-                plugin_err = await self.event_manager.trigger(exec_ctx, stage, chat)
+                plugin_err = None
+                if not (web_only and is_recall and self._search_plugin is not None):
+                    plugin_err = await self.event_manager.trigger(exec_ctx, stage, chat)
+                # 通用 CHUNK_SEARCH 只查知识库。内置工具显式启用联网时，在重排前合并网页线索。
+                if (is_recall and effective_use_web and self._search_plugin is not None
+                        and (plugin_err is None or plugin_err.error_type == ERR_SEARCH_NOTHING.error_type)
+                        and not _is_signal_cancelled(signal)):
+                    rows = chat.state.search_result or []
+                    if not any(r and r.chunk_type == "web_search" for r in rows):
+                        web = await self._search_plugin.search_web_if_enabled(exec_ctx, request, effective_en)
+                        if web:
+                            chat.state.search_result = [*rows, *web]
+                            plugin_err = None
             except asyncio.CancelledError:
                 return ToolResult(ok=False, error="Tool call interrupted by user")
             except Exception as exc:
@@ -1215,20 +1286,18 @@ class SearchPapersRuntime:
                     error=f"Paper retrieval error at stage '{stage.value}': {plugin_err.description}",
                 )
 
-            # 关键修正：未能在召回前完成年份收敛时，必须在召回后立刻、重排/合并/Top-K 截断前执行年份过滤，
-            # 防止范围外高分候选占据 Top-K 名额把已召回的目标年份候选提前截断。
-            if (
-                stage in (EventType.CHUNK_SEARCH_PARALLEL, EventType.CHUNK_SEARCH)
-                and year_range is not None
-                and not scope.year_filtered_upfront
-                and chat.state.search_result
-            ):
-                recalled_rows = [row for row in chat.state.search_result if row is not None]
+            # 本地前置筛选不覆盖网页。召回和网页抓取都可能加入新候选，在下一阶段截断前过滤。
+            if year_range is not None and (is_recall or stage == EventType.WEB_FETCH):
+                candidates = chat.state.effective_results
+                if not candidates:
+                    continue
                 try:
-                    filtered_recalled, had_year_meta = await self._filter_results_by_year(recalled_rows, year_range)
+                    filtered_recalled, had_year_meta = await self._filter_results_by_year(
+                        [row for row in candidates if row is not None], year_range, prefiltered_ids=prefiltered_ids,
+                    )
                 except Exception as exc:
                     return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
-                if not had_year_meta:
+                if not year_filtered_after_recall and not had_year_meta:
                     return self._year_filter_unsupported_result(
                         year_range=year_range,
                         normalized_query=normalized_query,
@@ -1236,7 +1305,7 @@ class SearchPapersRuntime:
                         tool_call_id=tool_call_id,
                     )
                 year_filtered_after_recall = True
-                chat.state.search_result = filtered_recalled
+                candidates[:] = filtered_recalled
                 if not filtered_recalled:
                     break
 
@@ -1244,10 +1313,12 @@ class SearchPapersRuntime:
         final_results = [row for row in chat.state.effective_results if row is not None]
         filter_status: FilterStatus = scope.filter_status
 
-        if year_range is not None and not scope.year_filtered_upfront:
+        if year_range is not None:
             if not year_filtered_after_recall or (final_results and effective_use_web):
                 try:
-                    final_results, had_year_meta = await self._filter_results_by_year(final_results, year_range)
+                    final_results, had_year_meta = await self._filter_results_by_year(
+                        final_results, year_range, prefiltered_ids=prefiltered_ids,
+                    )
                 except Exception as exc:
                     return _retrieval_failure(exc, tool_call_id, effective_kb_ids)
                 if not year_filtered_after_recall and not had_year_meta:
@@ -1281,28 +1352,24 @@ class SearchPapersRuntime:
             diagnostics=diag,
             truncated_before=truncated_before,
         )
-        text_output = truncate_tool_output(text_output)
-
         image_blocks: list[dict[str, str]] = []
         images_meta: list[dict[str, Any]] = []
-        for idx, img in enumerate(extracted_images):
-            binding = image_bindings[idx] if idx < len(image_bindings) else _FormattedImageBinding(label="")
-            block = _data_uri_to_image_block(img.data_uri, label=binding.label)
-            if block is not None:
-                image_blocks.append(block)
-                # 直接传递核实阶段得到的句柄列表，展示标签仅用于显示，杜绝标题中 `[c1]` 污染验证状态
-                verified_handles = list(binding.handles)
-                images_meta.append(
-                    {
-                        "figure_index": idx + 1,
-                        "chunk_id": img.chunk_id,
-                        "knowledge_base_id": img.knowledge_base_id,
-                        "url": img.url,
-                        "handles": verified_handles,
-                        "verified": bool(verified_handles),
-                        "label": binding.label,
-                    }
-                )
+        for idx, (img, binding) in enumerate(zip(extracted_images, image_bindings, strict=True), 1):
+            image_blocks.append({
+                "type": "image",
+                "data": base64.b64encode(img.image.data).decode("ascii"),
+                "mime_type": img.image.mime_type,
+                "label": binding.label,
+            })
+            images_meta.append({
+                "figure_index": idx,
+                "chunk_id": img.chunk_id,
+                "knowledge_base_id": img.knowledge_base_id,
+                "url": img.url,
+                "handles": list(binding.handles),
+                "verified": bool(binding.handles),
+                "label": binding.label,
+            })
 
         meta: dict[str, Any] = {
             "tool_call_id": tool_call_id or "",
@@ -1337,17 +1404,17 @@ class SearchPapersRuntime:
         self,
         rows: Sequence[SearchResult],
         year_range: tuple[int, int],
+        *,
+        prefiltered_ids: frozenset[str] | None = None,
     ) -> tuple[list[SearchResult], bool]:
-        """在重排与 Top-K 截断前按年份过滤候选；chunk 缺年份时自动回查 `knowledge_repo.get_knowledge_by_ids`。"""
-        if not rows:
-            return [], False
+        """保留已通过文献年份筛选的本地块。网页只能使用自身的发布时间，不能拿 URL 回查文献。"""
         start_year, end_year = year_range
-        years: list[int | None] = [_extract_result_year(row) for row in rows]
-
-        # 对 chunk 未携带年份的候选，按 knowledge_id 批量回查文档级元数据
-        if self.knowledge_repo is not None:
+        candidates = [(row, _extract_result_year(row)) for row in rows]
+        doc_years: dict[str, int] = {}
+        if prefiltered_ids is None and self.knowledge_repo is not None:
             missing_doc_ids = unique_ids(
-                [row.knowledge_id for row, y in zip(rows, years, strict=True) if y is None and row.knowledge_id]
+                [row.knowledge_id for row, year in candidates
+                 if row.chunk_type != "web_search" and year is None and row.knowledge_id]
             )
             if missing_doc_ids:
                 docs = await self.knowledge_repo.get_knowledge_by_ids(missing_doc_ids)
@@ -1356,21 +1423,23 @@ class SearchPapersRuntime:
                     for doc in docs
                     if doc is not None and (year := _extract_knowledge_year(doc)) is not None
                 }
-                if doc_years:
-                    years = [
-                        y if y is not None else doc_years.get(row.knowledge_id)
-                        for row, y in zip(rows, years, strict=True)
-                    ]
 
-        if not any(y is not None for y in years):
-            return [], False
-
-        matched = [
-            row
-            for row, year in zip(rows, years, strict=True)
-            if year is not None and start_year <= year <= end_year
-        ]
-        return matched, True
+        matched: list[SearchResult] = []
+        # 空集合表示本地文献全部被排除，None 表示仓储不支持前置年份筛选。
+        had_year_meta = prefiltered_ids is not None
+        for row, year in candidates:
+            if row.chunk_type != "web_search":
+                if prefiltered_ids is not None:
+                    if row.knowledge_id in prefiltered_ids:
+                        matched.append(row)
+                    continue
+                if year is None:
+                    year = doc_years.get(row.knowledge_id)
+            if year is not None:
+                had_year_meta = True
+                if start_year <= year <= end_year:
+                    matched.append(row)
+        return matched, had_year_meta
 
     @staticmethod
     def _year_filter_unsupported_result(

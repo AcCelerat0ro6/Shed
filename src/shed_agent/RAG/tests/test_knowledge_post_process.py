@@ -96,6 +96,27 @@ def test_keyword_summary_and_questions_index_without_embedding_service():
     asyncio.run(run())
 
 
+def test_generated_summary_has_no_first_paragraph_parent():
+    async def run():
+        doc, kb = paper(), library(vector_enabled=False)
+        paragraphs = [text(0, "First paragraph."), text(1, "Another result.")]
+        payload = KnowledgePostProcessPayload(knowledge_id=doc.id, knowledge_base_id=kb.id)
+        summary = plan_subtasks(payload, doc, kb, paragraphs)[0]
+        repo, models, writer = AsyncMock(), AsyncMock(), AsyncMock()
+        repo.list_chunks_by_knowledge_id_and_types.return_value = paragraphs
+        repo.image_info_by_parent.return_value = {}
+        repo.subtask_pending.return_value = repo.save_summary.return_value = True
+        models.get_chat_model.return_value.chat.return_value = ChatResponse(content="Whole paper summary.")
+        service = GenerationService(repo=repo, prompts=RagPrompts.load(), models=models, index_engine=writer)
+        await service.process_summary_generation(summary, doc, kb, final=True)
+        saved = repo.save_summary.await_args.args[-1]
+        assert saved.chunk_type == "summary" and saved.knowledge_id == doc.id
+        assert not saved.parent_chunk_id
+        writer.batch_index.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 def test_plan_filters_sorts_and_uses_boundary_ids_and_latest_attempt():
     doc = paper()
     kb = library(question_generation_enabled=True)
